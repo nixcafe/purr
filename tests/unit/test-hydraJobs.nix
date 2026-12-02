@@ -262,6 +262,25 @@ mkSuite {
             goodbye = "goodbye-x86_64-linux";
           };
         };
+    "system argument does not read deprecated pkgs.system or force pkgs" =
+      assertEq
+        {
+          noDeprecated =
+            (fromDir {
+              systemPkgs.x86_64-linux.system = throw "pkgs.system must not be read";
+            }).build.x86_64-linux.hello;
+          lazyPkgs =
+            (fromDir {
+              systemPkgs = {
+                x86_64-linux = throw "pkgs must not be forced";
+                aarch64-linux = throw "pkgs must not be forced";
+              };
+            }).test;
+        }
+        {
+          noDeprecated = "hello-x86_64-linux";
+          lazyPkgs.x86_64-linux.unit = "tests-pass";
+        };
     "systems restrict the evaluation" = assertEq (builtins.attrNames
       (fromDir {
         systems = [ "x86_64-linux" ];

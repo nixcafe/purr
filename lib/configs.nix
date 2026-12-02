@@ -34,6 +34,17 @@ let
     resolveRole
     ;
 
+  # Default home directory matching Linux / Darwin conventions for root and
+  # regular users.
+  defaultHomeDirectory =
+    isDarwin: user:
+    if user == "root" then
+      (if isDarwin then "/var/root" else "/root")
+    else if isDarwin then
+      "/Users/${user}"
+    else
+      "/home/${user}";
+
   # Direct builder callers may omit `effectiveInputs`.
   withEffective =
     inputs: effectiveInputs: if effectiveInputs == null then inputs else effectiveInputs;
@@ -236,7 +247,7 @@ let
                     {
                       _module.args.user = h.user;
                       home.username = mkDefault h.user;
-                      home.homeDirectory = mkDefault (if isDarwin then "/Users/${h.user}" else "/home/${h.user}");
+                      home.homeDirectory = mkDefault (defaultHomeDirectory isDarwin h.user);
                     }
                     h.path
                   ];
@@ -611,9 +622,7 @@ let
           purrLib = homeLibFor hm hostLib;
           autoInjectModules = optional autoInject {
             home.username = mkDefault hostParsed.user;
-            home.homeDirectory = mkDefault (
-              if isDarwin then "/Users/${hostParsed.user}" else "/home/${hostParsed.user}"
-            );
+            home.homeDirectory = mkDefault (defaultHomeDirectory isDarwin hostParsed.user);
           };
           purr = {
             meta = {

@@ -176,16 +176,22 @@ let
         dir = resolvedDirs.overlaysDir;
       };
 
-      callCtx = pkgs: {
-        inherit
-          extraArgs
-          inputs
-          namespace
-          pkgs
-          src
-          ;
-        purrLib = mergedLib;
-      };
+      callCtx =
+        {
+          pkgs,
+          system ? null,
+        }:
+        {
+          inherit
+            extraArgs
+            inputs
+            namespace
+            pkgs
+            src
+            system
+            ;
+          purrLib = mergedLib;
+        };
 
       # Discovered packages, registered into `pkgs` on the `final` fixpoint so
       # one-way dependencies between them resolve lazily (mutual cycles recurse
@@ -193,7 +199,7 @@ let
       packagesOverlay =
         final: _:
         autoModules.autoPackages (
-          callCtx final
+          callCtx { pkgs = final; }
           // {
             dir = resolvedDirs.packagesDir;
             byName = byName.packages or false;
@@ -322,7 +328,7 @@ let
           pkgs ? mkPkgs system,
         }:
         let
-          ctx = callCtx pkgs;
+          ctx = callCtx { inherit pkgs system; };
           discover =
             dir: flag:
             autoModules.autoModules (

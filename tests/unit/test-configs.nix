@@ -412,6 +412,37 @@ mkSuite {
             homeDirectory = "/srv/other";
           };
         };
+    "root homeDirectory defaults to /root on linux and /var/root on darwin, overridable" =
+      let
+        rootArgs = {
+          matchingHomes = [ (user "root") ];
+        };
+        homeFor = args: modules: {
+          inherit (homeOf (evalBridge (rootArgs // args) modules) "root") username homeDirectory;
+        };
+      in
+      assertEq
+        {
+          linux = homeFor { } [ ];
+          darwin = homeFor darwinBridge [ ];
+          overridden = homeFor { } [
+            { purr.users.root.homeConfig.home.homeDirectory = "/custom/root"; }
+          ];
+        }
+        {
+          linux = {
+            username = "root";
+            homeDirectory = "/root";
+          };
+          darwin = {
+            username = "root";
+            homeDirectory = "/var/root";
+          };
+          overridden = {
+            username = "root";
+            homeDirectory = "/custom/root";
+          };
+        };
     "extra home modules apply to every user, the home module comes last" =
       let
         cfg = evalBridge {
@@ -1586,6 +1617,35 @@ mkSuite {
             username = null;
             homeDirectory = null;
           };
+        };
+    "autoInject sets /root on linux and /var/root on darwin for root, overridable" =
+      let
+        fields = cfg: { inherit (cfg.config.home) username homeDirectory; };
+        linuxRoot = (buildHomes { discoveredHomes.x86_64-linux."root@myhost" = homeModule; })."root@myhost";
+        darwinRoot =
+          (buildHomes { discoveredHomes.aarch64-darwin."root@macbook" = homeModule; })."root@macbook";
+        overridden =
+          (buildHomes {
+            discoveredHomes.x86_64-linux."root@myhost" = homeModule;
+            extraModules.home = [ { home.homeDirectory = "/custom/root"; } ];
+          })."root@myhost";
+      in
+      assertEq
+        {
+          linux = fields linuxRoot;
+          darwin = fields darwinRoot;
+          overridden = overridden.config.home.homeDirectory;
+        }
+        {
+          linux = {
+            username = "root";
+            homeDirectory = "/root";
+          };
+          darwin = {
+            username = "root";
+            homeDirectory = "/var/root";
+          };
+          overridden = "/custom/root";
         };
     "the home module comes last, after the extra modules" =
       let

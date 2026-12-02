@@ -493,6 +493,7 @@ mkSuite {
               ;
           };
           darwinHomeDir = result.homeConfigurations."alice@macbook".config.home.homeDirectory;
+          rootHomeDir = result.homeConfigurations."root@server".config.home.homeDirectory;
         }
         {
           linux = {
@@ -502,6 +503,7 @@ mkSuite {
             packages = [ "alice-pkg" ];
           };
           darwinHomeDir = "/Users/alice";
+          rootHomeDir = "/root";
         };
 
     "standalone home extraSpecialArgs carries purr metadata, systemMeta back-links, and no purrLib" =

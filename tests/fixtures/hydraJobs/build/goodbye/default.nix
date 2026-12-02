@@ -4,4 +4,4 @@
   lib,
   ...
 }:
-"goodbye-${system}"
+if pkgs ? _throw then throw pkgs._throw else "goodbye-${system}"
