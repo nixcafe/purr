@@ -44,6 +44,8 @@
           '';
         in
         {
+          formatter = pkgs.nixfmt-tree;
+
           devShells.default = pkgs.mkShell {
             name = "purr-dev";
             inherit (pre-commit-check) shellHook;
@@ -78,5 +80,6 @@
     {
       devShells = builtins.mapAttrs (_: v: v.devShells) perSystem;
       checks = builtins.mapAttrs (_: v: v.checks) perSystem;
+      formatter = builtins.mapAttrs (_: v: v.formatter) perSystem;
     };
 }

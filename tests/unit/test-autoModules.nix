@@ -121,6 +121,59 @@ mkSuite {
       src = project;
       dir = "checks";
     }) { lint = "check-x86_64-linux"; };
+    "explicit system resolves without touching pkgs.stdenv or pkgs.system" = assertEq (discovered
+      autoModules
+      {
+        dir = "hydraJobs/test";
+        system = "x86_64-linux";
+        pkgs = {
+          stdenv = throw "stdenv must not be forced";
+          system = throw "pkgs.system must not be read";
+        };
+      }
+    ) { unit = "tests-pass"; };
+    "omitted system falls back to pkgs.stdenv.hostPlatform.system before pkgs.system" = assertEq (
+      discovered
+        autoModules
+        {
+          dir = "hydraJobs/test";
+          pkgs = {
+            stdenv.hostPlatform.system = "x86_64-linux";
+            system = throw "pkgs.system must not be read";
+          };
+        }
+    ) { unit = "tests-pass"; };
+    "evalPerSystem and packagesOverlay resolve system without reading pkgs.system" =
+      let
+        proj = purr.evalProject {
+          src = fixtures;
+          inputs = { };
+          dirs = {
+            checksDir = "hydraJobs/test";
+            packagesDir = "hydraJobs/test";
+          };
+        };
+        overlayResult = proj.packagesOverlay {
+          stdenv.hostPlatform.system = "x86_64-linux";
+          system = throw "pkgs.system must not be read";
+        } { };
+        perSystemResult = proj.evalPerSystem {
+          system = "x86_64-linux";
+          pkgs = {
+            stdenv = throw "stdenv must not be forced";
+            system = throw "pkgs.system must not be read";
+          };
+        };
+      in
+      assertEq
+        {
+          overlay = overlayResult.unit;
+          perSystem = perSystemResult.checks.unit;
+        }
+        {
+          overlay = "tests-pass";
+          perSystem = "tests-pass";
+        };
   };
 
   autoPackages = {

@@ -42,7 +42,6 @@
           '';
         };
       };
-      devShells = dev.devShells or { };
-      checks = dev.checks or { };
+      inherit (dev) devShells checks formatter;
     };
 }

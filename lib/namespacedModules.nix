@@ -150,8 +150,18 @@ let
           # Resolve each declared argument like the module system's
           # `applyModuleArgs`, falling back to `config._module.args` (e.g.
           # `user`), then force purr's own keys.
+          #
+          # When `purr` has a default (`{ purr ? { }, ... }:`) and is absent
+          # from `args`, omit it so the default applies without forcing
+          # `config._module.args` (which would recurse in `imports` or fail
+          # outside purr). Other defaulted args keep nixpkgs' `applyModuleArgs`
+          # behavior so `_module.args` overrides them.
+          fargs = functionArgsOf original;
           forwardedArgs =
-            builtins.mapAttrs (name: _: args.${name} or config._module.args.${name}) (functionArgsOf original)
+            args
+            // builtins.mapAttrs (name: _: args.${name} or config._module.args.${name}) (
+              if (fargs.purr or false) && !(args ? purr) then builtins.removeAttrs fargs [ "purr" ] else fargs
+            )
             // {
               inherit inputs namespace;
               lib = extendLib args.lib;

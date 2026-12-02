@@ -684,6 +684,158 @@ mkSuite {
           disabled = "off";
           deduped = "from-author";
         };
+
+    "defaulted purr argument uses its default without specialArgs.purr (including in imports, options, config)" =
+      let
+        mod =
+          {
+            purr ? {
+              meta = {
+                isDarwin = false;
+                tag = "fallback";
+              };
+            },
+            lib,
+            ...
+          }:
+          {
+            imports = lib.optional (purr.meta.isDarwin or false) {
+              config.fromImport = "darwin-import";
+            };
+            options = {
+              fromImport = lib.mkOption {
+                type = lib.types.str;
+                default = "none";
+              };
+              fromOption = lib.mkOption {
+                type = lib.types.str;
+                default = purr.meta.tag or "missing";
+              };
+              fromConfig = lib.mkOption {
+                type = lib.types.str;
+                default = "unset";
+              };
+            };
+            config.fromConfig = if purr.meta.isDarwin or false then "darwin" else "linux";
+          };
+        wrapped = wrapModule { namespace = "ns"; } mod;
+        standalone = lib.evalModules { modules = [ wrapped ]; };
+        withPurr = lib.evalModules {
+          modules = [ wrapped ];
+          specialArgs.purr.meta = {
+            isDarwin = true;
+            tag = "supplied";
+          };
+        };
+      in
+      assertEq
+        {
+          standalone = {
+            inherit (standalone.config) fromImport fromOption fromConfig;
+          };
+          withPurr = {
+            inherit (withPurr.config) fromImport fromOption fromConfig;
+          };
+        }
+        {
+          standalone = {
+            fromImport = "none";
+            fromOption = "fallback";
+            fromConfig = "linux";
+          };
+          withPurr = {
+            fromImport = "darwin-import";
+            fromOption = "supplied";
+            fromConfig = "darwin";
+          };
+        };
+
+    "defaulted purr argument works in functor modules without specialArgs.purr" =
+      let
+        functorMod = {
+          __functor =
+            _:
+            {
+              purr ? { },
+              lib,
+              ...
+            }:
+            {
+              imports = lib.optional (purr.meta.isDarwin or false) { config.flag = "darwin"; };
+              config.flag = lib.mkDefault "standalone";
+            };
+        };
+        wrapped = wrapModule { namespace = "ns"; } functorMod;
+      in
+      assertEq
+        {
+          withoutPurr = evalFlag [ wrapped ];
+          withPurr =
+            (mkEvalModules {
+              modules = [ wrapped ];
+              shim = flagShim;
+              specialArgs.purr.meta.isDarwin = true;
+            }).config.flag;
+        }
+        {
+          withoutPurr = "standalone";
+          withPurr = "darwin";
+        };
+
+    "non-purr defaulted module arg still receives _module.args overrides like native evalModules" =
+      let
+        mod =
+          {
+            foo ? "default",
+            lib,
+            ...
+          }:
+          {
+            options.out = lib.mkOption { type = lib.types.str; };
+            config.out = foo;
+          };
+        wrapped = wrapModule { namespace = "ns"; } mod;
+        nativeEval = lib.evalModules {
+          modules = [
+            { _module.args.foo = "override"; }
+            mod
+          ];
+        };
+        wrappedEval = lib.evalModules {
+          modules = [
+            { _module.args.foo = "override"; }
+            wrapped
+          ];
+        };
+      in
+      assertEq wrappedEval.config.out nativeEval.config.out;
+
+    "forwards full args set so args@{ ... }: args.purr or { } works with and without specialArgs.purr" =
+      let
+        mod =
+          { lib, ... }@allArgs:
+          let
+            purr = allArgs.purr or { };
+          in
+          {
+            options.out = lib.mkOption { type = lib.types.str; };
+            config.out = purr.meta.name or "none";
+          };
+        wrapped = wrapModule { namespace = "ns"; } mod;
+      in
+      assertEq
+        {
+          absent = (lib.evalModules { modules = [ wrapped ]; }).config.out;
+          present =
+            (lib.evalModules {
+              modules = [ wrapped ];
+              specialArgs.purr.meta.name = "box";
+            }).config.out;
+        }
+        {
+          absent = "none";
+          present = "box";
+        };
   };
 
   wrapModuleSet = {

@@ -1,10 +1,10 @@
 # Auto-discovery of per-system outputs (packages, checks, shells, apps, ...),
 # the formatter, overlays and templates.
 #
-# Per-system functions take a call context `{ src, pkgs, purrLib, namespace,
-# inputs, extraArgs ? { }, dir, byName ? false }`, where `purrLib` is the lib
-# handed to modules and `dir` is relative to `src` (`null` disables
-# discovery).
+# Per-system functions take a call context `{ src, pkgs, system ? null,
+# purrLib, namespace, inputs, extraArgs ? { }, dir, byName ? false }`, where
+# `purrLib` is the lib handed to modules and `dir` is relative to `src` (`null`
+# disables discovery).
 {
   lib,
   modules,
@@ -19,6 +19,7 @@ let
   perSystemArgs =
     {
       pkgs,
+      system ? null,
       purrLib,
       namespace,
       inputs,
@@ -32,7 +33,7 @@ let
     }
     // {
       inherit pkgs;
-      inherit (pkgs) system;
+      system = if system != null then system else pkgs.stdenv.hostPlatform.system or pkgs.system;
     };
 
   importMod =

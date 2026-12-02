@@ -164,8 +164,7 @@ let
               lib = purrLib;
             }
             // {
-              inherit pkgs;
-              inherit (pkgs) system;
+              inherit pkgs system;
             };
         in
         foldl' (

@@ -262,7 +262,7 @@ in
         Directory name under `src` for the per-system formatter.
         If `null`, auto-detects from `formatters/` then `formatter/`.
         The `default.nix` in this directory is imported per-system
-        and must return a derivation (e.g. `pkgs.nixfmt-rfc-style`).
+        and must return a derivation (e.g. `pkgs.nixfmt-tree`).
       '';
     };
 
@@ -437,7 +437,7 @@ in
           namespace,
           ...
         }: {
-          formatter = pkgs.nixfmt-rfc-style;
+          formatter = pkgs.nixfmt-tree;
         }
       '';
     };
