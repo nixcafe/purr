@@ -1,40 +1,48 @@
-{ lib }:
+# Resolution of the per-output source directories under a project's `src`.
+{ lib, ... }:
 let
-  inherit (lib) filter head;
+  # Conventional directory names, tried in order, for each `<output>Dir`
+  # setting left at `null`.
+  candidates = {
+    appsDir = [ "apps" ];
+    checksDir = [ "checks" ];
+    formatterDir = [
+      "formatters"
+      "formatter"
+    ];
+    homesDir = [ "homes" ];
+    hydraJobsDir = [ "hydraJobs" ];
+    legacyPackagesDir = [ "legacyPackages" ];
+    libDir = [ "lib" ];
+    overlaysDir = [ "overlays" ];
+    packagesDir = [ "packages" ];
+    shellsDir = [
+      "shells"
+      "devShells"
+    ];
+    systemsDir = [
+      "systems"
+      "hosts"
+    ];
+    templatesDir = [ "templates" ];
+  };
 
+  # resolveDir :: Path -> String | null -> [String] -> String | null
+  #
+  # `dir` when set, otherwise the first of `candidates` that exists under
+  # `src`, otherwise `null`.
   resolveDir =
     src: dir: candidates:
     if dir != null then
       dir
     else
-      let
-        found = filter (d: builtins.pathExists (src + "/${d}")) candidates;
-      in
-      if found != [ ] then head found else null;
+      lib.findFirst (candidate: builtins.pathExists (src + "/${candidate}")) null candidates;
 
-  resolveDirs = src: cfg: {
-    checksDir = resolveDir src cfg.checksDir [ "checks" ];
-    shellsDir = resolveDir src cfg.shellsDir [
-      "shells"
-      "devShells"
-    ];
-    overlaysDir = resolveDir src cfg.overlaysDir [ "overlays" ];
-    packagesDir = resolveDir src cfg.packagesDir [ "packages" ];
-    appsDir = resolveDir src cfg.appsDir [ "apps" ];
-    templatesDir = resolveDir src cfg.templatesDir [ "templates" ];
-    systemsDir = resolveDir src cfg.systemsDir [
-      "systems"
-      "hosts"
-    ];
-    homesDir = resolveDir src cfg.homesDir [ "homes" ];
-    formatterDir = resolveDir src cfg.formatterDir [
-      "formatters"
-      "formatter"
-    ];
-    legacyPackagesDir = resolveDir src cfg.legacyPackagesDir [ "legacyPackages" ];
-    libDir = resolveDir src cfg.libDir [ "lib" ];
-    hydraJobsDir = resolveDir src cfg.hydraJobsDir [ "hydraJobs" ];
-  };
+  # resolveDirs :: Path -> AttrSet (String | null) -> AttrSet (String | null)
+  #
+  # Resolves every known `<output>Dir` (see `candidates`); settings missing
+  # from `cfg` count as `null`.
+  resolveDirs = src: cfg: builtins.mapAttrs (name: resolveDir src (cfg.${name} or null)) candidates;
 in
 {
   inherit resolveDir resolveDirs;

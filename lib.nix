@@ -1,104 +1,112 @@
+# purr's public API. Files under `lib/` are implementation details; this file
+# wires their dependencies and re-exports them as `inputs.purr.lib.<name>`.
 { lib }:
 let
-  attrs = import ./lib/attrs.nix;
-
+  args = import ./lib/args.nix;
+  fs = import ./lib/fs.nix;
+  namespacedModules = import ./lib/namespacedModules.nix;
+  resolveInput = import ./lib/resolveInput.nix;
   systems = import ./lib/systems.nix;
 
-  fs = import ./lib/fs.nix;
+  meta = import ./lib/meta.nix { inherit lib resolveInput; };
+  resolveDir = import ./lib/resolveDir.nix { inherit lib; };
+  modules = import ./lib/modules.nix { inherit fs lib; };
 
-  mods = import ./lib/modules.nix {
-    inherit fs lib;
+  purrLib = import ./lib/purrLib.nix { inherit lib modules namespacedModules; };
+
+  autoModules = import ./lib/autoModules.nix {
+    inherit lib modules;
+    inherit (args) purrArgs;
   };
 
-  nsm = import ./lib/namespacedModules.nix;
+  configs = import ./lib/configs.nix {
+    inherit lib meta resolveInput;
+    inherit (args) purrArgs;
+    inherit (purrLib) mergePurrLib;
+  };
 
-  confs = import ./lib/configs.nix {
+  hydraJobs = import ./lib/hydraJobs.nix {
     inherit lib;
-    inherit (libBuilder) mergePurrLib;
+    inherit (args) purrArgs;
+    inherit (meta) imagesFromConfigs;
   };
 
-  resolver = import ./lib/resolveDir.nix {
-    inherit lib;
-  };
-
-  libBuilder = import ./lib/purrLib.nix {
-    inherit lib attrs;
-    modules = mods;
-    namespacedModules = nsm;
-  };
-
-  autoMods = import ./lib/autoModules.nix {
-    modules = mods;
-  };
-
-  mkFlakeMod = import ./lib/mkFlake.nix {
+  evalProject = import ./lib/evalProject.nix {
     inherit
-      attrs
-      confs
+      autoModules
+      configs
+      hydraJobs
       lib
-      mods
-      nsm
+      meta
+      modules
+      namespacedModules
+      purrLib
+      resolveDir
       systems
       ;
-    resolveDir = resolver;
-    purrLib = libBuilder;
-    autoMods = autoMods;
+    inherit (args) purrArgs;
   };
 
-  hj = import ./lib/hydraJobs.nix {
-    inherit lib;
-    attrs = attrs;
-  };
+  mkFlake = import ./lib/mkFlake.nix { inherit evalProject lib systems; };
 in
-rec {
-  # ---- attributes ----
-  inherit (attrs) optionalAttrs;
-
-  # ---- systems ----
+{
+  inherit (lib) optionalAttrs;
+  inherit (args) purrArgs;
   inherit (systems) defaultSystems eachDefaultSystem eachSystem;
+  inherit (fs) getDefaultNixFiles listSubdirs;
 
-  # ---- filesystem ----
-  inherit (fs) getDefaultNixFiles;
-
-  # ---- modules ----
-  inherit (mods)
+  inherit (modules)
     collectModules
     discoverHomes
     discoverModules
+    discoverScopedDirs
     discoverSystems
     findModules
     findModulesByName
     findModulesFlat
     findModulesLib
     loadModules
-    readDirModules
-    mergeModuleTree
     validateByName
     ;
 
-  # ---- namespace wrapping ----
-  inherit (nsm) deepMapAttrs wrapModule wrapModuleSet;
+  inherit (namespacedModules)
+    buildModuleExports
+    dedupeByKey
+    deepMapAttrs
+    mkModuleKey
+    moduleKeys
+    wrapModule
+    wrapModuleSet
+    ;
 
-  # ---- config builders ----
-  inherit (confs)
-    buildHomeConfigs
-    buildSystemConfigs
+  inherit (meta)
+    buildHostMeta
+    buildMeta
     buildSystemRegistry
     findMatchingHomes
     formatOutputKey
     imagesFromConfigs
     parseArchFormat
     parseUserHost
+    reservedMetaKeys
     ;
 
-  # ---- directory resolution ----
-  inherit (resolver) resolveDir resolveDirs;
+  inherit (resolveInput) defaultHomeManager defaultNixDarwin resolveRole;
 
-  # ---- library construction ----
-  inherit (libBuilder) buildImportedPurrLib buildMergedLib mergePurrLib;
+  inherit (configs)
+    buildHomeConfigs
+    buildSystemConfigs
+    homeLibFor
+    mkHomeManagerBridge
+    mkSpecialArgs
+    perHostLib
+    purrUsersOptionModule
+    ;
 
-  # ---- auto-discovery ----
-  inherit (autoMods)
+  inherit (resolveDir) resolveDir resolveDirs;
+  inherit (purrLib) buildImportedPurrLib buildMergedLib mergePurrLib;
+
+  inherit (autoModules)
     autoFormatter
     autoModules
     autoPackages
@@ -106,14 +114,14 @@ rec {
     templateModules
     ;
 
-  # ---- hydraJobs ----
-  inherit (hj)
+  inherit (hydraJobs)
     buildHydraJobs
+    configOutputs
     filterSystems
     hydraJobsFromDir
     mirrorOutputs
     ;
 
-  # ---- mkFlake ----
-  inherit (mkFlakeMod) mkFlake;
+  inherit evalProject;
+  inherit (mkFlake) mkFlake;
 }

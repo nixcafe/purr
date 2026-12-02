@@ -1,154 +1,157 @@
-{ modules }:
+# Auto-discovery of per-system outputs (packages, checks, shells, apps, ...),
+# the formatter, overlays and templates.
+#
+# Per-system functions take a call context `{ src, pkgs, purrLib, namespace,
+# inputs, extraArgs ? { }, dir, byName ? false }`, where `purrLib` is the lib
+# handed to modules and `dir` is relative to `src` (`null` disables
+# discovery).
+{
+  lib,
+  modules,
+  purrArgs,
+}:
 let
-  inherit (import ./args.nix) purrArgs;
+  inherit (lib) isFunction optionalAttrs;
+
+  # Every per-system module gets the system's `pkgs` splatted in (so both
+  # `{ pkgs, system, ... }` and `{ hello, ... }` work), with purr's own args
+  # on top.
+  perSystemArgs =
+    {
+      pkgs,
+      purrLib,
+      namespace,
+      inputs,
+      extraArgs ? { },
+      ...
+    }:
+    pkgs
+    // purrArgs {
+      inherit extraArgs inputs namespace;
+      lib = purrLib;
+    }
+    // {
+      inherit pkgs;
+      inherit (pkgs) system;
+    };
 
   importMod =
-    pkgs: purrLib: namespace: inputs: extraArgs: module:
+    ctx: module:
     let
       raw = import module;
     in
-    if builtins.isFunction raw then
-      raw (
-        pkgs
-        // (purrArgs {
-          inherit
-            extraArgs
-            inputs
-            namespace
-            ;
-          lib = purrLib;
-        })
-        // {
-          inherit pkgs;
-          inherit (pkgs) system;
-        }
-      )
-    else
-      raw;
+    if isFunction raw then raw (perSystemArgs ctx) else raw;
 
-  autoModules =
-    src: pkgs: purrLib: namespace: inputs: extraArgs: dir: packagesByName:
-    if dir != null then
-      let
-        regularMods = modules.findModulesLib src dir;
-        byNameMods = if packagesByName then modules.findModulesByName src dir else { };
-        allMods = regularMods // byNameMods;
-      in
-      builtins.mapAttrs (_: importMod pkgs purrLib namespace inputs extraArgs) allMods
-    else
-      { };
-
-  # Like `importMod`, but wraps the result with `lib.makeOverridable` so that
-  # discovered packages behave like `callPackage`-created nixpkgs packages:
-  # they gain `.override`/`.overrideDerivation` and can therefore override each
-  # other (e.g. one package wrapping another). Used both for the flake's
-  # `packages.<system>.*` output and for the overlay that auto-registers them
-  # into `pkgs` (see `mkFlake.nix` / `flake-module.nix`).
+  # `makeOverridable` gives discovered packages `.override` like a
+  # `callPackage` package, so they can override each other through `pkgs`.
   importPackagesMod =
-    pkgs: purrLib: namespace: inputs: extraArgs: module:
+    ctx: module:
     let
       raw = import module;
-      args =
-        pkgs
-        // (purrArgs {
-          inherit
-            extraArgs
-            inputs
-            namespace
-            ;
-          lib = purrLib;
-        })
-        // {
-          inherit pkgs;
-          inherit (pkgs) system;
-        };
     in
-    if builtins.isFunction raw then purrLib.makeOverridable raw args else raw;
+    if isFunction raw then lib.makeOverridable raw (perSystemArgs ctx) else raw;
 
-  autoPackages =
-    src: pkgs: purrLib: namespace: inputs: extraArgs: dir: packagesByName:
-    if dir != null then
-      let
-        regularMods = modules.findModulesLib src dir;
-        byNameMods = if packagesByName then modules.findModulesByName src dir else { };
-        allMods = regularMods // byNameMods;
-      in
-      builtins.mapAttrs (_: importPackagesMod pkgs purrLib namespace inputs extraArgs) allMods
-    else
-      { };
+  # `byName` also includes `<dir>/by-name/<shard>/<name>/package.nix`.
+  discover =
+    importer:
+    {
+      src,
+      dir,
+      byName ? false,
+      ...
+    }@ctx:
+    optionalAttrs (dir != null) (
+      builtins.mapAttrs (_: importer ctx) (
+        modules.findModulesLib src dir // optionalAttrs byName (modules.findModulesByName src dir)
+      )
+    );
 
+  # `<src>/<dir>/default.nix`, or `null` when absent.
   autoFormatter =
-    src: pkgs: purrLib: namespace: inputs: extraArgs: dir:
-    if dir != null then
-      let
-        f = src + "/${dir}/default.nix";
-      in
-      if builtins.pathExists f then importMod pkgs purrLib namespace inputs extraArgs f else null
-    else
-      null;
+    {
+      src,
+      dir,
+      ...
+    }@ctx:
+    let
+      file = src + "/${dir}/default.nix";
+    in
+    if dir != null && builtins.pathExists file then importMod ctx file else null;
 
+  # Plain `final: prev: attrs` overlays are passed through unwrapped so they
+  # keep their own source position (nix-repl shows the user's file, not a purr
+  # lambda). Only curried or otherwise unusual overlays, detected by probing
+  # with dummy args, are wrapped.
   overlayModules =
-    src: overlaysDir:
-    if overlaysDir != null then
-      let
-        overlayMods = modules.findModulesLib src overlaysDir;
-        normalizeOverlay =
-          fn: final: prev:
-          let
-            result = fn final prev;
-          in
-          if builtins.isFunction result then result prev else result;
-        # Pass plain `final: prev: attrs` overlays through unwrapped so they
-        # keep their own source position: nix-repl shows the user's overlay
-        # file (overlays/<name>/default.nix) instead of purr's wrapper lambda.
-        # Only wrap when normalization is actually needed: probing with dummy
-        # args yields a function (curried/function-returning overlays) or throws.
-        passThrough =
-          fn:
-          if !builtins.isFunction fn then
-            fn
-          else
-            let
-              probe = builtins.tryEval (builtins.isFunction (fn null null));
-            in
-            if probe.success && !probe.value then fn else normalizeOverlay fn;
-      in
-      builtins.mapAttrs (_: path: passThrough (import path)) overlayMods
-    else
-      { };
-
-  templateModules =
-    src: templatesDir: templatesRecursive: purrLib: namespace: inputs: extraArgs:
-    if templatesDir != null then
-      let
-        scan = if templatesRecursive then modules.findModulesLib else modules.findModulesFlat;
-        mods = scan src templatesDir;
-      in
-      builtins.mapAttrs (
-        _: module:
+    { src, dir }:
+    let
+      normalize =
+        fn: final: prev:
         let
-          raw = import module;
+          result = fn final prev;
         in
-        if builtins.isFunction raw then
-          raw (purrArgs {
-            inherit
-              extraArgs
-              inputs
-              namespace
-              ;
-            lib = purrLib;
-          })
+        if isFunction result then result prev else result;
+
+      passThrough =
+        fn:
+        if !isFunction fn then
+          fn
         else
-          raw
-      ) mods
-    else
-      { };
+          let
+            probe = builtins.tryEval (isFunction (fn null null));
+          in
+          if probe.success && !probe.value then fn else normalize fn;
+    in
+    optionalAttrs (dir != null) (
+      builtins.mapAttrs (_: path: passThrough (import path)) (modules.findModulesLib src dir)
+    );
+
+  # Function templates are called with purr's args only (no `pkgs`).
+  # `recursive` scans nested directories, not just immediate subdirectories.
+  templateModules =
+    {
+      src,
+      dir,
+      recursive ? false,
+      purrLib,
+      namespace,
+      inputs,
+      extraArgs ? { },
+    }:
+    let
+      args = purrArgs {
+        inherit extraArgs inputs namespace;
+        lib = purrLib;
+      };
+      load =
+        path:
+        let
+          raw = import path;
+        in
+        if isFunction raw then raw args else raw;
+      mapTree = builtins.mapAttrs (
+        _: v:
+        if builtins.isPath v then
+          load v
+        else if builtins.isAttrs v then
+          mapTree v
+        else
+          v
+      );
+    in
+    optionalAttrs (dir != null) (
+      if recursive then
+        mapTree (modules.findModulesLib src dir)
+      else
+        builtins.mapAttrs (_: load) (modules.findModulesFlat src dir)
+    );
 in
 {
+  autoModules = discover importMod;
+  autoPackages = discover importPackagesMod;
+
   inherit
     autoFormatter
-    autoModules
-    autoPackages
     overlayModules
     templateModules
     ;

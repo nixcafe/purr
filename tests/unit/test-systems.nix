@@ -1,79 +1,48 @@
-# Unit tests for lib/systems.nix
 { lib }:
 let
-  systems = import ../../lib/systems.nix;
+  h = import ../helpers.nix { inherit lib; };
+  inherit (h) assertEq mkSuite;
+  inherit (h.purr) defaultSystems eachDefaultSystem eachSystem;
 in
-{
+mkSuite {
+  defaultSystems = {
+    "contains the three supported systems" = assertEq defaultSystems [
+      "x86_64-linux"
+      "aarch64-linux"
+      "aarch64-darwin"
+    ];
+  };
+
   eachSystem = {
-    tests = {
-      "maps a single system" = {
-        expr = systems.eachSystem [ "x86_64-linux" ] (s: "system-${s}");
-        expected = {
-          x86_64-linux = "system-x86_64-linux";
-        };
-      };
-      "maps multiple systems" = {
-        expr = systems.eachSystem [
-          "x86_64-linux"
-          "aarch64-linux"
-        ] (s: s);
-        expected = {
-          x86_64-linux = "x86_64-linux";
-          aarch64-linux = "aarch64-linux";
-        };
-      };
-      "handles empty list" = {
-        expr = systems.eachSystem [ ] (s: s);
-        expected = { };
-      };
-      "maps to the correct value per system" = {
-        expr = systems.eachSystem [
+    "maps a single system" = assertEq (eachSystem [ "x86_64-linux" ] (s: "sys:${s}")) {
+      x86_64-linux = "sys:x86_64-linux";
+    };
+
+    "maps multiple systems passing each name to f" =
+      assertEq
+        (eachSystem [
           "x86_64-linux"
           "aarch64-darwin"
           "aarch64-linux"
-        ] (s: "got:${s}");
-        expected = {
+        ] (s: "got:${s}"))
+        {
           x86_64-linux = "got:x86_64-linux";
           aarch64-darwin = "got:aarch64-darwin";
           aarch64-linux = "got:aarch64-linux";
         };
-      };
-      "function receives the system name" = {
-        expr = systems.eachSystem [ "aarch64-darwin" ] (s: "got:${s}");
-        expected = {
-          aarch64-darwin = "got:aarch64-darwin";
-        };
-      };
-    };
-  };
 
-  defaultSystems = {
-    tests = {
-      "defaultSystems has the three supported systems" = {
-        expr = systems.defaultSystems;
-        expected = [
-          "x86_64-linux"
-          "aarch64-linux"
-          "aarch64-darwin"
-        ];
-      };
-    };
+    "returns {} for empty list" = assertEq (eachSystem [ ] lib.id) { };
   };
 
   eachDefaultSystem = {
-    tests = {
-      "iterates over default systems" = {
-        expr = systems.eachDefaultSystem (_: "ok");
-        expected = {
-          x86_64-linux = "ok";
-          aarch64-linux = "ok";
-          aarch64-darwin = "ok";
-        };
-      };
-      "eachDefaultSystem is eachSystem applied to defaultSystems" = {
-        expr = systems.eachDefaultSystem lib.id;
-        expected = systems.eachSystem systems.defaultSystems lib.id;
-      };
+    "applies f to every default system" = assertEq (eachDefaultSystem (_: "ok")) {
+      x86_64-linux = "ok";
+      aarch64-linux = "ok";
+      aarch64-darwin = "ok";
     };
+
+    "matches eachSystem defaultSystems" = assertEq (eachDefaultSystem lib.id) (
+      eachSystem defaultSystems lib.id
+    );
   };
 }

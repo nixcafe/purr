@@ -7,6 +7,7 @@
 {
   _type = "package";
   name = "hello";
+  outPath = "hello-pkg-${pkgs.system}";
   inherit namespace;
   libHasNs = lib ? "demo";
   inherit (pkgs) system;

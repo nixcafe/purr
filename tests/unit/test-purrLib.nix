@@ -1,193 +1,247 @@
-# Unit tests for lib/purrLib.nix: lib construction and merging.
 { lib }:
 let
-  inherit (lib) attrNames sort;
+  h = import ../helpers.nix { inherit lib; };
+  inherit (h)
+    assertEq
+    assertHasAttr
+    assertNoAttr
+    assertSubset
+    mkSuite
+    ;
+  inherit (h.purr) buildImportedPurrLib buildMergedLib mergePurrLib;
 
-  attrs = import ../../lib/attrs.nix;
-  fs = import ../../lib/fs.nix;
-  mods = import ../../lib/modules.nix {
-    inherit fs lib;
-  };
-  nsm = import ../../lib/namespacedModules.nix;
-  libBuilder = import ../../lib/purrLib.nix {
-    inherit lib attrs;
-    modules = mods;
-    namespacedModules = nsm;
-  };
-
-  fixturesDir = ../fixtures;
+  fixtures = ../fixtures;
 in
-{
-  mergePurrLib = {
-    tests = {
-      "returns plain lib when imported lib is null" = {
-        expr =
-          let
-            result = libBuilder.mergePurrLib lib null "ns";
-          in
-          {
-            hasNamespace = result ? "ns";
-            libComplete = (result ? attrNames) && (result ? lists);
-          };
-        expected = {
-          hasNamespace = false;
-          libComplete = true;
-        };
-      };
-      "injects imported lib under namespace when set" = {
-        expr =
-          let
-            result = libBuilder.mergePurrLib lib {
-              greet = "hello";
-            } "demo";
-          in
-          {
-            hasNamespace = result ? "demo";
-            greet = result.demo.greet;
-            standardLibPreserved = result ? attrNames;
-          };
-        expected = {
-          hasNamespace = true;
-          greet = "hello";
-          standardLibPreserved = true;
-        };
-      };
-      "merges directly when no namespace" = {
-        expr =
-          let
-            result = libBuilder.mergePurrLib lib {
-              greet = "hello";
-            } null;
-          in
-          {
-            inherit (result) greet;
-            standardLibPreserved = result ? attrNames;
-          };
-        expected = {
-          greet = "hello";
-          standardLibPreserved = true;
-        };
-      };
-    };
-  };
-
+mkSuite {
   buildImportedPurrLib = {
-    tests = {
-      "returns null when libDir is null" = {
-        expr = libBuilder.buildImportedPurrLib {
-          src = fixturesDir;
-          libDir = null;
+    "returns null when libDir is null" = assertEq (buildImportedPurrLib {
+      src = fixtures;
+      libDir = null;
+      namespace = "demo";
+      inputs = { };
+      flattenLib = false;
+    }) null;
+
+    "builds nested lib from directory layout" =
+      assertEq
+        (buildImportedPurrLib {
+          src = fixtures;
+          libDir = "lib";
           namespace = "demo";
           inputs = { };
           flattenLib = false;
+        })
+        {
+          helpers.helperUtil = "helper";
+          utils.utilFunc = "util";
         };
-        expected = null;
-      };
-      "builds nested lib from fixture dir" = {
-        expr =
-          let
-            result = libBuilder.buildImportedPurrLib {
-              src = fixturesDir;
-              libDir = "lib";
-              namespace = "demo";
-              inputs = { };
-              flattenLib = false;
-            };
-          in
-          {
-            keys = sort (a: b: a < b) (attrNames result);
-            helper = result.helpers.helperUtil;
-            util = result.utils.utilFunc;
+
+    "flattenLib merges sub-module leaves into root" =
+      assertEq
+        (buildImportedPurrLib {
+          src = fixtures;
+          libDir = "lib";
+          namespace = "demo";
+          inputs = { };
+          flattenLib = true;
+        })
+        {
+          helperUtil = "helper";
+          utilFunc = "util";
+        };
+
+    "supports plain attrset modules and root default.nix in nested layout" =
+      assertEq
+        (buildImportedPurrLib {
+          src = fixtures;
+          libDir = "plain-lib";
+          namespace = "demo";
+          inputs = { };
+          flattenLib = false;
+        })
+        {
+          rootKey = "root";
+          data.theme = "dark";
+          fn.helper = "works";
+        };
+
+    "supports plain attrset modules and root default.nix in flat layout" =
+      assertEq
+        (buildImportedPurrLib {
+          src = fixtures;
+          libDir = "plain-lib";
+          namespace = "demo";
+          inputs = { };
+          flattenLib = true;
+        })
+        {
+          rootKey = "root";
+          theme = "dark";
+          helper = "works";
+        };
+
+    "passes inputs, namespace, and lazy self-referencing lib.<namespace> to function modules" =
+      let
+        # Inject two synthetic lib files via builtins.toFile to verify fixpoint self-reference.
+        baseFile = builtins.toFile "base.nix" ''
+          { inputs, namespace, ... }: {
+            tag = "''${namespace}:''${inputs.marker}";
+          }
+        '';
+        derivedFile = builtins.toFile "derived.nix" ''
+          { lib, namespace, ... }: {
+            echo = "from-''${lib.''${namespace}.base.tag}";
+          }
+        '';
+        purrLib = import ../../lib/purrLib.nix {
+          inherit lib;
+          modules.findModulesLib = _: _: {
+            base = baseFile;
+            derived = derivedFile;
           };
-        expected = {
-          keys = [
-            "helpers"
-            "utils"
-          ];
-          helper = "helper";
-          util = "util";
+          namespacedModules = import ../../lib/namespacedModules.nix;
         };
-      };
-      "flattenLib merges sub-module leaves into root" = {
-        expr =
-          let
-            result = libBuilder.buildImportedPurrLib {
-              src = fixturesDir;
-              libDir = "lib";
-              namespace = "demo";
-              inputs = { };
-              flattenLib = true;
-            };
-          in
-          {
-            helper = result.helperUtil;
-            util = result.utilFunc;
-            noNested = !(result ? helpers) && !(result ? utils);
-          };
-        expected = {
-          helper = "helper";
-          util = "util";
-          noNested = true;
+      in
+      assertEq
+        (purrLib.buildImportedPurrLib {
+          src = fixtures + "/nonexistent";
+          libDir = "lib";
+          namespace = "demo";
+          inputs.marker = "in1";
+          flattenLib = false;
+        })
+        {
+          base.tag = "demo:in1";
+          derived.echo = "from-demo:in1";
         };
-      };
-      "root default.nix is merged in" = {
-        expr =
-          let
-            result = libBuilder.buildImportedPurrLib {
-              src = fixturesDir;
-              libDir = "lib";
-              namespace = "demo";
-              inputs = { };
-              flattenLib = false;
-            };
-          in
-          builtins.isAttrs result;
-        expected = true;
-      };
-      "plain attrset lib modules are not called as functions" = {
-        expr =
-          let
-            result = libBuilder.buildImportedPurrLib {
-              src = fixturesDir;
-              libDir = "plain-lib";
-              namespace = "demo";
-              inputs = { };
-              flattenLib = true;
-            };
-          in
-          {
-            root = result.rootKey;
-            data = result.theme;
-            fn = result.helper;
-          };
-        expected = {
-          root = "root";
-          data = "dark";
-          fn = "works";
+  };
+
+  mergePurrLib = {
+    "returns baseLib untouched when importedPurrLib is null" =
+      let
+        merged = mergePurrLib lib null "ns";
+      in
+      assertEq
+        {
+          hasNs = merged ? ns;
+          hasStdlib = merged ? attrNames && merged ? lists;
+        }
+        {
+          hasNs = false;
+          hasStdlib = true;
         };
-      };
-      "plain attrset lib modules keep nested layout when flattenLib is false" = {
-        expr =
-          let
-            result = libBuilder.buildImportedPurrLib {
-              src = fixturesDir;
-              libDir = "plain-lib";
-              namespace = "demo";
-              inputs = { };
-              flattenLib = false;
-            };
-          in
-          {
-            root = result.rootKey;
-            data = result.data.theme;
-            fn = result.fn.helper;
-          };
-        expected = {
-          root = "root";
-          data = "dark";
-          fn = "works";
+
+    "injects importedPurrLib under namespace while preserving stdlib" =
+      let
+        merged = mergePurrLib lib { greet = "hello"; } "demo";
+      in
+      assertEq
+        {
+          greet = merged.demo.greet;
+          hasStdlib = merged ? attrNames;
+        }
+        {
+          greet = "hello";
+          hasStdlib = true;
         };
+
+    "merges directly into baseLib when namespace is null" =
+      let
+        merged = mergePurrLib lib { greet = "hello"; } null;
+      in
+      assertEq
+        {
+          inherit (merged) greet;
+          hasStdlib = merged ? attrNames;
+        }
+        {
+          greet = "hello";
+          hasStdlib = true;
+        };
+
+    "uses lib.extend so downstream extend preserves namespace" =
+      let
+        merged = mergePurrLib lib { greet = "hello"; } "demo";
+        extended = merged.extend (_: _: { extra = "added"; });
+      in
+      assertEq
+        {
+          greet = extended.demo.greet or null;
+          inherit (extended) extra;
+          hasStdlib = extended ? attrNames;
+        }
+        {
+          greet = "hello";
+          extra = "added";
+          hasStdlib = true;
+        };
+
+    "falls back to // when baseLib has no extend (namespaced)" =
+      assertEq (mergePurrLib { base = 1; } { greet = "hello"; } "demo")
+        {
+          base = 1;
+          demo.greet = "hello";
+        };
+
+    "falls back to // when baseLib has no extend (unnamespaced)" =
+      assertEq (mergePurrLib { base = 1; } { greet = "hello"; } null)
+        {
+          base = 1;
+          greet = "hello";
+        };
+  };
+
+  buildMergedLib = {
+    "prefers effectiveInputs.nixpkgs.lib when present" =
+      let
+        customBase = lib.extend (_: _: { marker = "from-effective"; });
+        merged = buildMergedLib {
+          effectiveInputs.nixpkgs.lib = customBase;
+          inherit lib;
+          importedPurrLib.helper = "ok";
+          namespace = "demo";
+        };
+      in
+      assertSubset merged {
+        marker = "from-effective";
+        demo.helper = "ok";
       };
-    };
+
+    "falls back to provided lib when effectiveInputs has no nixpkgs" =
+      let
+        merged = buildMergedLib {
+          effectiveInputs = { };
+          inherit lib;
+          importedPurrLib.helper = "ok";
+          namespace = "demo";
+        };
+      in
+      assertEq
+        {
+          helper = merged.demo.helper;
+          hasStdlib = merged ? attrNames;
+        }
+        {
+          helper = "ok";
+          hasStdlib = true;
+        };
+
+    "handles null importedPurrLib" =
+      let
+        merged = buildMergedLib {
+          effectiveInputs = { };
+          inherit lib;
+          importedPurrLib = null;
+          namespace = "demo";
+        };
+      in
+      assertNoAttr "demo" merged;
+
+    "preserves stdlib when importedPurrLib is null" = assertHasAttr "attrNames" (buildMergedLib {
+      effectiveInputs = { };
+      inherit lib;
+      importedPurrLib = null;
+      namespace = "demo";
+    });
   };
 }

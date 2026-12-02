@@ -10,12 +10,15 @@
 }:
 assert lib != null;
 assert namespace == "demo";
-assert purr != null && purr.meta.user == "root" && purr.meta.host == "server";
+assert purr != null && purr.meta.host == "server";
 assert purr.systemMeta != null && purr.systemMeta.name == "server";
 assert purr.lib != null && (purr.lib ? "demo");
 assert host == "server";
-assert user == "root";
+# Bridged homes receive `user` through `_module.args`, which cannot be read
+# while the module's shape is being computed, so assert it inside a value.
 {
-  home.stateVersion = "24.11";
+  home.stateVersion =
+    assert user == "root";
+    "24.11";
   activationPackage = "activation-root";
 }

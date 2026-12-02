@@ -1,18 +1,12 @@
-# Unit tests for lib/hydraJobs.nix.
 { lib }:
 let
-  attrsMod = import ../../lib/attrs.nix;
-
-  hj = import ../../lib/hydraJobs.nix {
-    inherit lib;
-    attrs = attrsMod;
-  };
-
-  confs = import ../../lib/configs.nix {
-    inherit lib;
-  };
-
-  inherit (hj)
+  inherit (import ../helpers.nix { inherit lib; })
+    assertAttrNames
+    assertEq
+    mkSuite
+    purr
+    ;
+  inherit (purr)
     buildHydraJobs
     configOutputs
     filterSystems
@@ -20,415 +14,223 @@ let
     mirrorOutputs
     ;
 
-  # imagesFromConfigs is not exported by hydraJobs.nix; it lives in configs.nix.
-  inherit (confs) imagesFromConfigs;
+  fixtures = ../fixtures;
 
-  fixturesDir = ../fixtures;
+  systemPkgs =
+    lib.genAttrs
+      [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ]
+      (system: {
+        inherit system;
+      });
 
-  mockSystemPkgs = {
-    "x86_64-linux" = {
-      system = "x86_64-linux";
+  fromDir =
+    args:
+    hydraJobsFromDir (
+      {
+        src = fixtures;
+        dir = "hydraJobs";
+        systems = null;
+        inherit systemPkgs;
+        purrLib = lib;
+        namespace = null;
+        inputs = { };
+      }
+      // args
+    );
+
+  build =
+    args:
+    buildHydraJobs (
+      {
+        src = fixtures;
+        inherit systemPkgs;
+        perSystemOutputs = { };
+        systemConfigs = { };
+        purrLib = lib;
+        namespace = null;
+        inputs = { };
+      }
+      // args
+    );
+
+  nixos = host: {
+    config.system.build.toplevel = "toplevel-${host}";
+  };
+  darwinCfg = host: { system = "darwin-${host}"; };
+  homeCfg = user: { activationPackage = "activation-${user}"; };
+
+  # Evaluating `pkgs` of these configs fails: grouping must not read it.
+  noPkgs = cfg: cfg // { pkgs = throw "pkgs must not be forced"; };
+
+  systemConfigs = {
+    nixosConfigurations = {
+      host1 = nixos "host1";
+      host2 = nixos "host2";
     };
-    "aarch64-linux" = {
-      system = "aarch64-linux";
+    darwinConfigurations.mac1 = darwinCfg "mac1";
+    configSystems = {
+      nixosConfigurations = {
+        host1 = "x86_64-linux";
+        host2 = "aarch64-linux";
+      };
+      darwinConfigurations.mac1 = "aarch64-darwin";
     };
-    "aarch64-darwin" = {
-      system = "aarch64-darwin";
-    };
+  };
+  homeConfigs = {
+    "alice@host1" = homeCfg "alice";
+    "bob@host2" = homeCfg "bob";
+  };
+  homeSystems = {
+    "alice@host1" = "x86_64-linux";
+    "bob@host2" = "aarch64-linux";
+  };
+
+  recipe = system: {
+    inherit system;
+    images = [ "iso" ];
+    cfg.config.system.build.images.iso = "iso-${system}";
   };
 in
-{
-  # ---- filterSystems ----
+mkSuite {
   filterSystems = {
-    tests = {
-      "null systems passes attrs through unchanged" = {
-        expr = filterSystems {
-          "x86_64-linux" = 1;
-          "aarch64-linux" = 2;
-        } null;
-        expected = {
-          "x86_64-linux" = 1;
-          "aarch64-linux" = 2;
+    "null keeps everything" =
+      assertEq
+        (filterSystems {
+          x86_64-linux = 1;
+          aarch64-linux = 2;
+        } null)
+        {
+          x86_64-linux = 1;
+          aarch64-linux = 2;
         };
-      };
-      "keeps only the listed systems" = {
-        expr = filterSystems {
-          "x86_64-linux" = 1;
-          "aarch64-linux" = 2;
-          "aarch64-darwin" = 3;
-        } [ "aarch64-linux" ];
-        expected = {
-          "aarch64-linux" = 2;
-        };
-      };
-      "returns empty when no systems match" = {
-        expr = filterSystems {
-          "x86_64-linux" = 1;
-        } [ "aarch64-linux" ];
-        expected = { };
-      };
-    };
+    "keeps only the listed systems" = assertEq (filterSystems {
+      x86_64-linux = 1;
+      aarch64-linux = 2;
+      aarch64-darwin = 3;
+    } [ "aarch64-linux" ]) { aarch64-linux = 2; };
+    "no match yields nothing" = assertEq (filterSystems { x86_64-linux = 1; } [ "aarch64-linux" ]) { };
   };
 
-  # ---- mirrorOutputs ----
-  mirrorOutputs = {
-    tests = {
-      "mirrors named per-system outputs" = {
-        expr = mirrorOutputs {
-          checks = {
-            "x86_64-linux" = {
-              lint = "pass";
-            };
-          };
-        } [ "checks" ] null;
-        expected = {
-          checks = {
-            "x86_64-linux" = {
-              lint = "pass";
-            };
-          };
+  mirrorOutputs =
+    let
+      outputs = {
+        checks = {
+          x86_64-linux.lint = "pass";
+          aarch64-linux.lint = "pass-arm";
         };
+        packages.x86_64-linux = { };
       };
-      "filters mirrored outputs by systems" = {
-        expr = mirrorOutputs {
-          checks = {
-            "x86_64-linux" = {
-              a = 1;
-            };
-            "aarch64-linux" = {
-              b = 2;
-            };
-          };
-        } [ "checks" ] [ "x86_64-linux" ];
-        expected = {
-          checks = {
-            "x86_64-linux" = {
-              a = 1;
-            };
-          };
-        };
-      };
-      "drops a mirror that becomes empty after filtering" = {
-        expr = mirrorOutputs {
-          checks."x86_64-linux".a = 1;
-        } [ "checks" ] [ "aarch64-linux" ];
-        expected = { };
-      };
-      "drops mirrors whose per-system content is empty" = {
-        expr =
-          mirrorOutputs
-            {
-              packages."x86_64-linux" = { };
-              checks."x86_64-linux".lint = "pass";
-            }
-            [
-              "packages"
-              "checks"
-            ]
-            null;
-        expected = {
-          checks."x86_64-linux".lint = "pass";
-        };
-      };
-      "empty names returns empty attrs" = {
-        expr = mirrorOutputs {
-          checks."x86_64-linux".a = 1;
-        } [ ] null;
-        expected = { };
-      };
-      "missing output name is skipped" = {
-        expr =
-          mirrorOutputs
-            {
-              checks."x86_64-linux".a = 1;
-            }
-            [
-              "checks"
-              "packages"
-            ]
-            null;
-        expected = {
-          checks."x86_64-linux".a = 1;
-        };
-      };
+    in
+    {
+      "mirrors the named outputs" = assertEq (mirrorOutputs {
+        checks.x86_64-linux.lint = "pass";
+      } [ "checks" ] null) { checks.x86_64-linux.lint = "pass"; };
+      "restricts them to the given systems" = assertEq (mirrorOutputs outputs
+        [ "checks" ]
+        [ "x86_64-linux" ]
+      ) { checks.x86_64-linux.lint = "pass"; };
+      "drops a mirror that becomes empty after filtering" = assertEq (mirrorOutputs outputs
+        [ "checks" ]
+        [ "aarch64-darwin" ]
+      ) { };
+      "drops systems and outputs with nothing in them" = assertEq (mirrorOutputs outputs
+        [
+          "packages"
+          "checks"
+        ]
+        [ "x86_64-linux" ]
+      ) { checks.x86_64-linux.lint = "pass"; };
+      "names without an output are skipped" = assertAttrNames (mirrorOutputs outputs [
+        "checks"
+        "devShells"
+      ] null) [ "checks" ];
+      "no names yields nothing" = assertEq (mirrorOutputs outputs [ ] null) { };
     };
-  };
 
-  # ---- configOutputs ----
-  configOutputs = {
-    tests = {
-      "groups nixosConfigurations by the configSystems map" = {
-        expr =
-          let
-            sysCfg = {
-              nixosConfigurations = {
-                host1 = {
-                  config.system.build.toplevel = "toplevel-host1";
-                };
-                host2 = {
-                  config.system.build.toplevel = "toplevel-host2";
-                };
-              };
-              configSystems.nixosConfigurations = {
-                host1 = "x86_64-linux";
-                host2 = "aarch64-linux";
-              };
-            };
-          in
-          (configOutputs sysCfg { } [ "nixosConfigurations" ] null { }).nixosConfigurations;
-        expected = {
-          "x86_64-linux" = {
-            host1 = "toplevel-host1";
-          };
-          "aarch64-linux" = {
-            host2 = "toplevel-host2";
-          };
-        };
-      };
-      "filters nixosConfigurations by systems" = {
-        expr =
-          let
-            sysCfg = {
-              nixosConfigurations = {
-                host1 = {
-                  config.system.build.toplevel = "toplevel-host1";
-                };
-                host2 = {
-                  config.system.build.toplevel = "toplevel-host2";
-                };
-              };
-              configSystems.nixosConfigurations = {
-                host1 = "x86_64-linux";
-                host2 = "aarch64-linux";
-              };
-            };
-          in
-          (configOutputs sysCfg { } [ "nixosConfigurations" ] [ "x86_64-linux" ] { }).nixosConfigurations;
-        expected = {
-          "x86_64-linux" = {
-            host1 = "toplevel-host1";
-          };
-        };
-      };
-      "groups darwinConfigurations by the configSystems map" = {
-        expr =
-          let
-            sysCfg = {
-              darwinConfigurations = {
-                mac1 = {
-                  system = "darwin-mac1";
-                };
-                mac2 = {
-                  system = "darwin-mac2";
-                };
-              };
-              configSystems.darwinConfigurations = {
-                mac1 = "aarch64-darwin";
-                mac2 = "x86_64-darwin";
-              };
-            };
-          in
-          (configOutputs sysCfg { } [ "darwinConfigurations" ] null { }).darwinConfigurations;
-        expected = {
-          "aarch64-darwin" = {
-            mac1 = "darwin-mac1";
-          };
-          "x86_64-darwin" = {
-            mac2 = "darwin-mac2";
-          };
-        };
-      };
-      "groups homeConfigurations by the homeSystems map" = {
-        expr =
-          let
-            homes = {
-              "alice@host1" = {
-                activationPackage = "activation-alice";
-              };
-              "bob@host2" = {
-                activationPackage = "activation-bob";
-              };
-            };
-          in
-          (configOutputs { } homes [ "homeConfigurations" ] null {
-            "alice@host1" = "x86_64-linux";
-            "bob@host2" = "aarch64-linux";
-          }).homeConfigurations;
-        expected = {
-          "x86_64-linux" = {
-            "alice@host1" = "activation-alice";
-          };
-          "aarch64-linux" = {
-            "bob@host2" = "activation-bob";
-          };
-        };
-      };
-      "filters homeConfigurations by systems" = {
-        expr =
-          let
-            homes = {
-              "alice@host1" = {
-                activationPackage = "activation-alice";
-              };
-              "bob@host2" = {
-                activationPackage = "activation-bob";
-              };
-            };
-          in
-          (configOutputs { } homes [ "homeConfigurations" ] [ "x86_64-linux" ] {
-            "alice@host1" = "x86_64-linux";
-            "bob@host2" = "aarch64-linux";
-          }).homeConfigurations;
-        expected = {
-          "x86_64-linux" = {
-            "alice@host1" = "activation-alice";
-          };
-        };
-      };
-      "combines nixos, darwin, and home groups" = {
-        expr =
-          let
-            sysCfg = {
-              nixosConfigurations = {
-                host1 = {
-                  config.system.build.toplevel = "toplevel-host1";
-                };
-              };
-              darwinConfigurations = {
-                mac1 = {
-                  system = "darwin-mac1";
-                };
-              };
-              configSystems = {
-                nixosConfigurations.host1 = "x86_64-linux";
-                darwinConfigurations.mac1 = "aarch64-darwin";
-              };
-            };
-            homes = {
-              "alice@host1" = {
-                activationPackage = "activation-alice";
-              };
-            };
-            result =
-              configOutputs sysCfg homes
-                [
-                  "nixosConfigurations"
-                  "darwinConfigurations"
-                  "homeConfigurations"
-                ]
-                null
-                {
-                  "alice@host1" = "x86_64-linux";
-                };
-          in
+  configOutputs =
+    let
+      configs =
+        args:
+        configOutputs (
           {
-            nixos = result.nixosConfigurations."x86_64-linux".host1 or null;
-            darwin = result.darwinConfigurations."aarch64-darwin".mac1 or null;
-            home = result.homeConfigurations."x86_64-linux"."alice@host1" or null;
-          };
-        expected = {
-          nixos = "toplevel-host1";
-          darwin = "darwin-mac1";
-          home = "activation-alice";
+            inherit systemConfigs homeConfigs homeSystems;
+            names = [
+              "nixosConfigurations"
+              "darwinConfigurations"
+              "homeConfigurations"
+            ];
+          }
+          // args
+        );
+    in
+    {
+      "groups every kind by system into its job" = assertEq (configs { }) {
+        nixosConfigurations = {
+          x86_64-linux.host1 = "toplevel-host1";
+          aarch64-linux.host2 = "toplevel-host2";
+        };
+        darwinConfigurations.aarch64-darwin.mac1 = "darwin-mac1";
+        homeConfigurations = {
+          x86_64-linux."alice@host1" = "activation-alice";
+          aarch64-linux."bob@host2" = "activation-bob";
         };
       };
-      # Regression guard: configOutputs must group purely from the pre-known
-      # system maps (configSystems / homeSystems) and never read cfg.pkgs.
-      # Reading cfg.pkgs.system used to force a full nixpkgs/stdenv evaluation
-      # per config just to obtain the system: the `throw` sentinels below fail
-      # loudly if that behavior is ever reintroduced.
-      "uses configSystems map so cfg.pkgs is never forced" = {
-        expr =
-          let
-            sysCfg = {
-              nixosConfigurations = {
-                host1 = {
-                  pkgs = throw "pkgs must not be forced";
-                  config.system.build.toplevel = "toplevel-host1";
-                };
-              };
-              configSystems.nixosConfigurations.host1 = "x86_64-linux";
+      "only the listed names are emitted" =
+        assertAttrNames
+          (configs {
+            names = [
+              "nixosConfigurations"
+              "homeConfigurations"
+            ];
+          })
+          [
+            "homeConfigurations"
+            "nixosConfigurations"
+          ];
+      "restricts every kind to the given systems" = assertEq (configs { systems = [ "x86_64-linux" ]; }) {
+        nixosConfigurations.x86_64-linux.host1 = "toplevel-host1";
+        homeConfigurations.x86_64-linux."alice@host1" = "activation-alice";
+      };
+      "a kind without a config in the systems is omitted" = assertAttrNames (configs {
+        systems = [ "aarch64-darwin" ];
+      }) [ "darwinConfigurations" ];
+      "grouping never reads cfg.pkgs" =
+        assertEq
+          (configs {
+            systemConfigs = systemConfigs // {
+              nixosConfigurations.host1 = noPkgs (nixos "host1");
             };
-            homes = {
-              "alice@host1" = {
-                pkgs = throw "pkgs must not be forced";
-                activationPackage = "activation-alice";
-              };
-            };
-            result =
-              configOutputs sysCfg homes
-                [
-                  "nixosConfigurations"
-                  "homeConfigurations"
-                ]
-                null
-                {
-                  "alice@host1" = "x86_64-linux";
-                };
-          in
+            homeConfigs."alice@host1" = noPkgs (homeCfg "alice");
+            homeSystems."alice@host1" = "x86_64-linux";
+            systems = [ "x86_64-linux" ];
+          })
           {
-            nixos = result.nixosConfigurations."x86_64-linux".host1;
-            home = result.homeConfigurations."x86_64-linux"."alice@host1";
+            nixosConfigurations.x86_64-linux.host1 = "toplevel-host1";
+            homeConfigurations.x86_64-linux."alice@host1" = "activation-alice";
           };
-        expected = {
-          nixos = "toplevel-host1";
-          home = "activation-alice";
-        };
-      };
-      "configSystems map is filtered by systems" = {
-        expr =
-          let
-            sysCfg = {
-              nixosConfigurations = {
-                host1 = {
-                  pkgs = throw "pkgs must not be forced";
-                  config.system.build.toplevel = "toplevel-host1";
-                };
-              };
-              configSystems.nixosConfigurations.host1 = "x86_64-linux";
-            };
-          in
-          {
-            shown =
-              (configOutputs sysCfg { } [ "nixosConfigurations" ] [ "x86_64-linux" ] { }).nixosConfigurations;
-            filteredOut =
-              (configOutputs sysCfg { } [ "nixosConfigurations" ] [ "aarch64-linux" ] { }).nixosConfigurations
-                or { };
-          };
-        expected = {
-          shown = {
-            "x86_64-linux" = {
-              host1 = "toplevel-host1";
-            };
-          };
-          filteredOut = { };
-        };
-      };
-      "unknown group name returns empty" = {
-        expr = configOutputs { } { } [ "nonexistent" ] null { };
-        expected = { };
-      };
-      "empty configs return empty" = {
-        expr = configOutputs { } { } [ "nixosConfigurations" ] null { };
-        expected = { };
-      };
+      "unknown names are skipped" = assertEq (configs { names = [ "nonexistent" ]; }) { };
+      "no configs yields nothing" = assertEq (configs {
+        systemConfigs = { };
+        homeConfigs = { };
+      }) { };
     };
-  };
 
-  # ---- hydraJobsFromDir ----
   hydraJobsFromDir = {
-    tests = {
-      "discovers build jobs for every system" = {
-        expr =
-          let
-            result = hydraJobsFromDir fixturesDir "hydraJobs" null mockSystemPkgs lib null { } { };
-          in
-          {
-            systems = builtins.attrNames (result.build or { });
-            hello = result.build."x86_64-linux".hello or null;
-            goodbye = result.build."aarch64-darwin".goodbye or null;
-          };
-        expected = {
+    "evaluates each job for every system" =
+      let
+        result = fromDir { };
+      in
+      assertEq
+        {
+          systems = builtins.attrNames result.build;
+          hello = result.build.x86_64-linux.hello;
+          goodbye = result.build.aarch64-darwin.goodbye;
+        }
+        {
           systems = [
             "aarch64-darwin"
             "aarch64-linux"
@@ -437,310 +239,146 @@ in
           hello = "hello-x86_64-linux";
           goodbye = "goodbye-aarch64-darwin";
         };
-      };
-      "test group only appears for systems with non-null jobs" = {
-        expr =
-          let
-            result = hydraJobsFromDir fixturesDir "hydraJobs" null mockSystemPkgs lib null { } { };
-          in
-          {
-            groups = builtins.attrNames result;
-            testSystems = builtins.attrNames (result.test or { });
+    "null jobs are skipped, and so are the systems and groups left empty" =
+      assertEq (fromDir { }).test
+        { x86_64-linux.unit = "tests-pass"; };
+    "a group of only null jobs is omitted" = assertAttrNames (fromDir { }) [
+      "build"
+      "test"
+    ];
+    "jobs that throw are skipped" =
+      assertEq
+        (fromDir {
+          systemPkgs = {
+            x86_64-linux = {
+              system = "x86_64-linux";
+            };
+            aarch64-linux = throw "no pkgs";
           };
-        expected = {
-          groups = [
-            "build"
-            "test"
-          ];
-          testSystems = [ "x86_64-linux" ];
-        };
-      };
-      "test.unit yields tests-pass on x86_64-linux only" = {
-        expr =
-          let
-            result = hydraJobsFromDir fixturesDir "hydraJobs" null mockSystemPkgs lib null { } { };
-          in
-          {
-            x86 = result.test."x86_64-linux".unit or null;
-            hasAarch64 = result.test ? "aarch64-linux";
+        }).build
+        {
+          x86_64-linux = {
+            hello = "hello-x86_64-linux";
+            goodbye = "goodbye-x86_64-linux";
           };
-        expected = {
-          x86 = "tests-pass";
-          hasAarch64 = false;
         };
-      };
-      "group with only null jobs is excluded" = {
-        expr = (hydraJobsFromDir fixturesDir "hydraJobs" null mockSystemPkgs lib null { } { }) ? "nope";
-        expected = false;
-      };
-      "filters to listed systems" = {
-        expr =
-          let
-            result = hydraJobsFromDir fixturesDir "hydraJobs" [
-              "x86_64-linux"
-            ] mockSystemPkgs lib null { } { };
-          in
-          {
-            systems = builtins.attrNames (result.build or { });
-            hasAarch64 = result.build ? "aarch64-linux";
-          };
-        expected = {
-          systems = [ "x86_64-linux" ];
-          hasAarch64 = false;
-        };
-      };
-      "null dir returns empty" = {
-        expr = hydraJobsFromDir fixturesDir null null mockSystemPkgs lib null { } { };
-        expected = { };
-      };
-      "missing dir returns empty" = {
-        expr = hydraJobsFromDir fixturesDir "nonexistent" null mockSystemPkgs lib null { } { };
-        expected = { };
-      };
-    };
+    "systems restrict the evaluation" = assertEq (builtins.attrNames
+      (fromDir {
+        systems = [ "x86_64-linux" ];
+      }).build
+    ) [ "x86_64-linux" ];
+    "systems without pkgs are ignored" = assertEq (builtins.attrNames
+      (fromDir {
+        systems = [
+          "x86_64-linux"
+          "riscv64-linux"
+        ];
+      }).build
+    ) [ "x86_64-linux" ];
+    "a null dir yields nothing" = assertEq (fromDir { dir = null; }) { };
+    "a missing dir yields nothing" = assertEq (fromDir { dir = "nonexistent"; }) { };
   };
 
-  # ---- imagesFromConfigs (imported from configs.nix) ----
-  imagesFromConfigs = {
-    tests = {
-      "extracts declared image formats from imageRecipes" = {
-        expr = imagesFromConfigs {
-          host = {
-            system = "x86_64-linux";
-            images = [ "iso" ];
-            cfg = {
-              config.system.build.images.iso = "iso-drv";
-            };
-          };
-        } null;
-        expected = {
-          host = {
-            iso = "iso-drv";
-          };
-        };
-      };
-      "structure is lazy: names come from declared formats" = {
-        expr =
-          let
-            result = imagesFromConfigs {
-              host = {
-                system = "x86_64-linux";
-                images = [
-                  "iso"
-                  "qemu"
-                ];
-                cfg = {
-                  config.system.build.images.iso = "iso-drv";
-                };
-              };
-            } null;
-          in
-          {
-            names = builtins.attrNames result.host;
-            iso = result.host.iso;
-            missingThrows = (builtins.tryEval result.host.qemu).success;
-          };
-        expected = {
-          names = [
-            "iso"
-            "qemu"
-          ];
-          iso = "iso-drv";
-          missingThrows = false;
-        };
-      };
-      "filters imageRecipes by system" = {
-        expr =
-          let
-            recipes = {
-              x86 = {
-                system = "x86_64-linux";
-                images = [ "iso" ];
-                cfg = {
-                  config.system.build.images.iso = "iso-x86";
-                };
-              };
-              arm = {
-                system = "aarch64-linux";
-                images = [ "iso" ];
-                cfg = {
-                  config.system.build.images.iso = "iso-arm";
-                };
-              };
-            };
-          in
-          {
-            hasX86 = (imagesFromConfigs recipes [ "x86_64-linux" ]) ? x86;
-            hasArm = (imagesFromConfigs recipes [ "x86_64-linux" ]) ? arm;
-          };
-        expected = {
-          hasX86 = true;
-          hasArm = false;
-        };
-      };
-      "returns empty when no recipes match" = {
-        expr = imagesFromConfigs { } null;
-        expected = { };
-      };
-    };
-  };
-
-  # ---- buildHydraJobs ----
   buildHydraJobs = {
-    tests = {
-      "combines dir jobs, mirrors, config outputs, images, and extra" = {
-        expr =
-          let
-            result = buildHydraJobs {
-              src = fixturesDir;
-              hydraJobsDir = "hydraJobs";
-              hydraSystems = [ "x86_64-linux" ];
-              hydraJobsInclude = [
-                "checks"
-                "nixosConfigurations"
-              ];
-              hydraJobsExtra = {
-                extraTop = {
-                  "x86_64-linux" = {
-                    custom = "extra";
-                  };
-                };
-              };
-              systemPkgs = mockSystemPkgs;
-              perSystemOutputs = {
-                checks = {
-                  "x86_64-linux" = {
-                    myCheck = "check-pass";
-                  };
-                };
-              };
-              systemConfigs = {
-                nixosConfigurations.host1 = {
-                  config.system.build.toplevel = "toplevel-host1";
-                };
-                configSystems.nixosConfigurations.host1 = "x86_64-linux";
-                imageRecipes.iso = {
-                  system = "x86_64-linux";
-                  images = [ "iso" ];
-                  cfg = {
-                    config.system.build.images.iso = "iso-drv";
-                  };
-                };
-              };
-              homeConfigs = { };
-              inherit lib;
-              namespace = null;
-              inputs = { };
-              extraArgs = { };
-            };
-          in
-          {
-            dirJob = result.build."x86_64-linux".hello or null;
-            check = result.checks."x86_64-linux".myCheck or null;
-            nixos = result.nixosConfigurations."x86_64-linux".host1 or null;
-            image = result.images.iso.iso or null;
-            extra = result.extraTop."x86_64-linux".custom or null;
+    "combines dir jobs, mirrors, configs, images and extra" =
+      let
+        result = build {
+          hydraJobsDir = "hydraJobs";
+          hydraSystems = [ "x86_64-linux" ];
+          hydraJobsInclude = [
+            "checks"
+            "nixosConfigurations"
+          ];
+          hydraJobsExtra.extraTop.x86_64-linux.custom = "extra";
+          perSystemOutputs.checks.x86_64-linux.lint = "check-pass";
+          systemConfigs = systemConfigs // {
+            imageRecipes.iso = recipe "x86_64-linux";
           };
-        expected = {
-          dirJob = "hello-x86_64-linux";
-          check = "check-pass";
-          nixos = "toplevel-host1";
-          image = "iso-drv";
-          extra = "extra";
         };
+      in
+      assertEq result {
+        build.x86_64-linux = {
+          hello = "hello-x86_64-linux";
+          goodbye = "goodbye-x86_64-linux";
+        };
+        test.x86_64-linux.unit = "tests-pass";
+        checks.x86_64-linux.lint = "check-pass";
+        nixosConfigurations.x86_64-linux.host1 = "toplevel-host1";
+        images.iso.iso = "iso-x86_64-linux";
+        extraTop.x86_64-linux.custom = "extra";
       };
-      "auto-detects include when null" = {
-        expr =
-          let
-            result = buildHydraJobs {
-              src = fixturesDir;
-              hydraJobsDir = null;
-              hydraSystems = null;
-              hydraJobsInclude = null;
-              hydraJobsExtra = { };
-              systemPkgs = mockSystemPkgs;
-              perSystemOutputs = {
-                checks = {
-                  "x86_64-linux" = {
-                    myCheck = "check-pass";
-                  };
-                };
-                packages = {
-                  "x86_64-linux" = {
-                    myPkg = "pkg-pass";
-                  };
-                };
-              };
-              systemConfigs = {
-                nixosConfigurations.host1 = {
-                  config.system.build.toplevel = "toplevel-host1";
-                };
-                configSystems.nixosConfigurations.host1 = "x86_64-linux";
-              };
-              homeConfigs = {
-                "alice@host1" = {
-                  activationPackage = "activation-alice";
-                };
-              };
-              homeSystems."alice@host1" = "x86_64-linux";
-              inherit lib;
-              namespace = null;
-              inputs = { };
-              extraArgs = { };
-            };
-          in
-          {
-            checks = result.checks."x86_64-linux".myCheck or null;
-            packages = result.packages."x86_64-linux".myPkg or null;
-            nixosConfigurations = result.nixosConfigurations."x86_64-linux".host1 or null;
-            homeConfigurations = result.homeConfigurations."x86_64-linux"."alice@host1" or null;
+    "include = null mirrors every non-empty output and config kind" =
+      assertEq
+        (build {
+          perSystemOutputs = {
+            checks.x86_64-linux.lint = "check-pass";
+            packages.x86_64-linux.pkg = "pkg-pass";
+            devShells.x86_64-linux = { };
+            formatter.x86_64-linux = "fmt";
           };
-        expected = {
-          checks = "check-pass";
-          packages = "pkg-pass";
-          nixosConfigurations = "toplevel-host1";
-          homeConfigurations = "activation-alice";
-        };
-      };
-      "explicit include overrides auto-detection" = {
-        expr =
-          let
-            result = buildHydraJobs {
-              src = fixturesDir;
-              hydraJobsDir = null;
-              hydraSystems = null;
-              hydraJobsInclude = [ "checks" ];
-              hydraJobsExtra = { };
-              systemPkgs = mockSystemPkgs;
-              perSystemOutputs = {
-                checks = {
-                  "x86_64-linux" = {
-                    myCheck = "check-pass";
-                  };
-                };
-                packages = {
-                  "x86_64-linux" = {
-                    myPkg = "pkg-pass";
-                  };
-                };
-              };
-              systemConfigs = { };
-              homeConfigs = { };
-              inherit lib;
-              namespace = null;
-              inputs = { };
-              extraArgs = { };
-            };
-          in
-          {
-            hasChecks = result ? checks;
-            hasPackages = result ? packages;
+          inherit systemConfigs homeConfigs homeSystems;
+        })
+        {
+          checks.x86_64-linux.lint = "check-pass";
+          packages.x86_64-linux.pkg = "pkg-pass";
+          formatter.x86_64-linux = "fmt";
+          nixosConfigurations = {
+            x86_64-linux.host1 = "toplevel-host1";
+            aarch64-linux.host2 = "toplevel-host2";
           };
-        expected = {
-          hasChecks = true;
-          hasPackages = false;
+          darwinConfigurations.aarch64-darwin.mac1 = "darwin-mac1";
+          homeConfigurations = {
+            x86_64-linux."alice@host1" = "activation-alice";
+            aarch64-linux."bob@host2" = "activation-bob";
+          };
         };
+    "an explicit include overrides auto-detection" = assertAttrNames (build {
+      hydraJobsInclude = [ "checks" ];
+      perSystemOutputs = {
+        checks.x86_64-linux.lint = "check-pass";
+        packages.x86_64-linux.pkg = "pkg-pass";
       };
-    };
+      inherit systemConfigs;
+    }) [ "checks" ];
+    "hydraSystems restricts every part, images by their recipe system" =
+      assertEq
+        (build {
+          hydraSystems = [ "x86_64-linux" ];
+          perSystemOutputs.checks = {
+            x86_64-linux.lint = "x86";
+            aarch64-linux.lint = "arm";
+          };
+          systemConfigs = systemConfigs // {
+            imageRecipes = {
+              x86 = recipe "x86_64-linux";
+              arm = recipe "aarch64-linux";
+            };
+          };
+        })
+        {
+          checks.x86_64-linux.lint = "x86";
+          nixosConfigurations.x86_64-linux.host1 = "toplevel-host1";
+          images.x86.iso = "iso-x86_64-linux";
+        };
+    "hydraJobsExtra wins over mirrored outputs and merges with them" =
+      assertEq
+        (build {
+          perSystemOutputs.checks.x86_64-linux = {
+            lint = "mirrored";
+            fmt = "mirrored";
+          };
+          hydraJobsExtra.checks.x86_64-linux = {
+            lint = "extra";
+            other = "extra";
+          };
+        }).checks
+        {
+          x86_64-linux = {
+            lint = "extra";
+            fmt = "mirrored";
+            other = "extra";
+          };
+        };
+    "nothing in yields an empty job set" = assertEq (build { }) { };
   };
 }

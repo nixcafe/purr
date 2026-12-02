@@ -12,10 +12,10 @@
         inherit (inputs.nixpkgs-lib) lib;
       };
 
-      # Use flake-compat to resolve dev flake's nixpkgs input
+      # The dev flake (pre-commit hooks, tests) keeps its own lock file;
+      # flake-compat resolves its inputs and it is re-evaluated with the
+      # repository root as its source.
       flake-compat = import ./vendor/flake-compat { src = ./dev; };
-
-      # Re-evaluate dev flake with root source + resolved inputs
       devFlake = import ./dev/flake.nix;
       dev = devFlake.outputs {
         nixpkgs = flake-compat.outputs.inputs.nixpkgs;
@@ -26,7 +26,7 @@
     {
       inherit lib;
       flakeModules = {
-        default = ./flake-module.nix;
+        default = ./modules;
       };
       templates = {
         default = {

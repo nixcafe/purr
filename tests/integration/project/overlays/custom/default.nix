@@ -1,3 +1,3 @@
-final: prev: {
+final: _prev: {
   custom = final.hello;
 }

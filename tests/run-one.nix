@@ -1,12 +1,6 @@
-# Run a single test case and print its failure as JSON.
+# Run one test case. Prints `[]` on success, otherwise a JSON failure record.
 #
-#   nix eval --impure \
-#     --argstr file "unit/test-attrs.nix" \
-#     --argstr group "optionalAttrs" \
-#     --argstr test "true returns attrs unchanged" \
-#     --expr 'import ./run-one.nix { ... }'
-#
-# Prints `[]` when the test passes, or a JSON failure record otherwise.
+# Driven by run-tests.sh, which supplies the test identity.
 {
   lib,
   file,
@@ -14,11 +8,12 @@
   test,
 }:
 let
-  runner = import ./runner.nix {
-    inherit lib;
-  };
-  m = import (./. + "/${file}") {
-    inherit lib;
-  };
+  runner = import ./runner.nix { inherit lib; };
+  suite = import (./. + "/${file}") { inherit lib; };
 in
-builtins.toJSON (runner.runTest group test m.${group}.tests.${test})
+builtins.toJSON (
+  map (f: {
+    inherit (f) group testName;
+    detail = runner.formatFailure f;
+  }) (runner.runTest group test suite.${group}.tests.${test})
+)

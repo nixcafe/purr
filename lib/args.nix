@@ -1,9 +1,6 @@
-# Shared module-argument construction.
-#
-# Every purr module call site merges `extraArgs` first and then forces purr's
-# own keys (`inputs`, `namespace`, `lib`) on top, so they always win. This is
-# the single place that encodes that merge order: per-system / system / home
-# call sites add only their site-specific keys.
+# Module arguments shared by every purr call site: `extraArgs` first, then
+# purr's own keys on top so they always win. Call sites add their own keys
+# (`pkgs`, `system`, ...).
 {
   purrArgs =
     {
@@ -12,12 +9,5 @@
       namespace,
       lib,
     }:
-    extraArgs
-    // {
-      inherit
-        inputs
-        namespace
-        lib
-        ;
-    };
+    extraArgs // { inherit inputs namespace lib; };
 }

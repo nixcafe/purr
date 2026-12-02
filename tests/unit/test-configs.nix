@@ -1,1041 +1,934 @@
-# Unit tests for lib/configs.nix: system and home config builders.
 { lib }:
 let
-  confs = import ../../lib/configs.nix {
-    inherit lib;
-  };
-
-  inherit (confs)
+  inherit (import ../helpers.nix { inherit lib; })
+    assertAttrNames
+    assertEq
+    assertSubset
+    assertThrows
+    homeShim
+    mkEvalModules
+    mkMockDarwin
+    mkMockHomeManager
+    mkMockInputs
+    mkMockNixpkgs
+    mkSuite
+    purr
+    ;
+  inherit (purr)
     buildHomeConfigs
     buildSystemConfigs
-    findMatchingHomes
-    formatOutputKey
-    imagesFromConfigs
-    parseArchFormat
-    parseUserHost
+    homeLibFor
+    mkHomeManagerBridge
+    mkSpecialArgs
+    perHostLib
     ;
 
-  homeFixture = ./fixtures/home/default.nix;
-  sysLinuxFixture = ./fixtures/system-linux/default.nix;
-  sysImageFixture = ./fixtures/system-image/default.nix;
-  sysImageDeployableFixture = ./fixtures/system-image-deployable/default.nix;
-  sysDarwinFixture = ./fixtures/system-darwin/default.nix;
-  sysMetaFunctionFixture = ./fixtures/system-meta-function/default.nix;
-  sysMetaReservedFixture = ./fixtures/system-meta-reserved/default.nix;
-  sysMetaMergeFixture = ./fixtures/system-meta-merge/default.nix;
-  sysMetaNotAttrsFixture = ./fixtures/system-meta-not-attrs/default.nix;
+  # Host and home entry modules; a sibling `meta.nix` is the host's file meta.
+  fx = name: ../fixtures/entries + "/${name}/default.nix";
+  homeModule = fx "home";
+  linux = fx "linux";
+  darwin = fx "darwin";
+  image = fx "image";
 
-  homeManagerInput = {
-    lib.homeManagerConfiguration = args: {
-      inherit (args) extraSpecialArgs modules;
+  inputs = mkMockInputs { eval = true; };
+  hm = mkMockHomeManager { };
+
+  # nixpkgs mocks that tell themselves apart by the host they build, the
+  # `pkgs` they import, or their `lib`.
+  nixpkgsBuilding =
+    marker:
+    mkMockNixpkgs {
+      inherit marker;
+      eval = true;
     };
-  };
+  nixpkgsImporting = marker: mkMockNixpkgs { pkgs = _: { inherit marker; }; };
+  nixpkgsWithLib =
+    marker: nixpkgs:
+    nixpkgs
+    // {
+      lib = lib.extend (_: _: { libMarker = marker; }) // {
+        inherit (nixpkgs.lib) nixosSystem;
+      };
+    };
 
-  nixosInputs = {
-    nixpkgs.lib.nixosSystem =
+  # `purr.meta` of a host without any user meta.
+  metaFor =
+    {
+      name,
+      arch ? "x86_64",
+      format ? "linux",
+    }:
+    {
+      inherit name arch format;
+      host = name;
+      archFormat = "${arch}-${format}";
+      system = "${arch}-${format}";
+      isDarwin = format == "darwin";
+      isLinux = format == "linux";
+      homes = [ ];
+      images = [ ];
+      deployable = true;
+    };
+
+  buildSystems =
+    args:
+    buildSystemConfigs (
       {
-        modules,
-        system,
-        specialArgs,
-      }:
+        discoveredHomes = { };
+        inherit inputs;
+      }
+      // args
+    );
+  linuxHost =
+    args:
+    (buildSystems ({ discoveredSystems.x86_64-linux.myhost = linux; } // args))
+    .nixosConfigurations.myhost;
+  darwinHost =
+    args:
+    (buildSystems ({ discoveredSystems.aarch64-darwin.mac1 = darwin; } // args))
+    .darwinConfigurations.mac1;
+  withHome = args: linuxHost ({ discoveredHomes.x86_64-linux."alice@myhost" = homeModule; } // args);
+
+  buildHomes =
+    args:
+    buildHomeConfigs (
       {
-        inherit modules specialArgs system;
-      };
-  };
+        discoveredHomes.x86_64-linux."alice@myhost" = homeModule;
+        inherit inputs;
+      }
+      // args
+    );
+  alice = args: (buildHomes args)."alice@myhost";
 
-  nixosWithHmInputs = nixosInputs // {
-    home-manager = {
-      darwinModules.home-manager = "hm-darwin";
-      nixosModules.home-manager = "hm-mod";
-    };
-  };
+  # A bridged user's `home` options, evaluated against the home shim.
+  homeWith =
+    specialArgs: cfg: name:
+    (lib.evalModules {
+      modules = [ homeShim ] ++ cfg.home-manager.users.${name}.imports;
+      inherit specialArgs;
+    }).config.home;
+  homeOf = homeWith { };
 
-  darwinInputs = {
-    nixpkgs.lib = { };
-    nix-darwin.lib.darwinSystem =
+  user = name: {
+    user = name;
+    path = homeModule;
+  };
+  bridge =
+    args:
+    mkHomeManagerBridge (
       {
-        modules,
-        system,
-        specialArgs,
-      }:
-      {
-        inherit modules specialArgs system;
-      };
+        format = "linux";
+        isDarwin = false;
+        matchingHomes = [ (user "alice") ];
+        hmInput = hm;
+        homeLib = { };
+        extraArgs = { };
+        extraHomeModules = [ ];
+        inputs = { };
+        namespace = "ns";
+        system = "x86_64-linux";
+        systemName = "myhost";
+        purr.meta = metaFor { name = "myhost"; };
+      }
+      // args
+    );
+  darwinBridge = {
+    format = "darwin";
+    isDarwin = true;
   };
 
-  darwinWithHmInputs = darwinInputs // {
-    home-manager = {
-      darwinModules.home-manager = "hm-darwin";
-      nixosModules.home-manager = "hm-mod";
-    };
-  };
-
-  sortByUser = builtins.sort (a: b: a.user < b.user);
-in
-{
-  # ---- parseArchFormat ----
-  parseArchFormat = {
-    tests = {
-      "parses x86_64-linux" = {
-        expr = parseArchFormat "x86_64-linux";
-        expected = {
-          arch = "x86_64";
-          format = "linux";
-        };
-      };
-      "parses aarch64-darwin" = {
-        expr = parseArchFormat "aarch64-darwin";
-        expected = {
-          arch = "aarch64";
-          format = "darwin";
-        };
-      };
-      "parses x86_64-iso" = {
-        expr = parseArchFormat "x86_64-iso";
-        expected = {
-          arch = "x86_64";
-          format = "iso";
-        };
-      };
-      "malformed archFormat yields nulls" = {
-        expr = parseArchFormat "x86_64";
-        expected = {
-          arch = null;
-          format = null;
-        };
-      };
-    };
-  };
-
-  # ---- parseUserHost ----
-  parseUserHost = {
-    tests = {
-      "parses alice@server" = {
-        expr = parseUserHost "alice@server";
-        expected = {
-          user = "alice";
-          host = "server";
-        };
-      };
-      "parses root@host" = {
-        expr = parseUserHost "root@host";
-        expected = {
-          user = "root";
-          host = "host";
-        };
-      };
-      "malformed userHost yields nulls" = {
-        expr = parseUserHost "alice";
-        expected = {
-          user = null;
-          host = null;
-        };
-      };
-    };
-  };
-
-  # ---- formatOutputKey ----
-  formatOutputKey = {
-    tests = {
-      "linux maps to nixosConfigurations" = {
-        expr = formatOutputKey "linux";
-        expected = "nixosConfigurations";
-      };
-      "darwin maps to darwinConfigurations" = {
-        expr = formatOutputKey "darwin";
-        expected = "darwinConfigurations";
-      };
-      "unsupported format throws" = {
-        expr = (builtins.tryEval (formatOutputKey "iso")).success;
-        expected = false;
-      };
-    };
-  };
-
-  # ---- findMatchingHomes ----
-  findMatchingHomes = {
-    tests = {
-      "finds matching homes across all architectures" = {
-        expr =
-          let
-            homes = {
-              "x86_64-linux" = {
-                "alice@myhost" = homeFixture;
-                "bob@other" = homeFixture;
-              };
-              "aarch64-linux" = {
-                "charlie@myhost" = homeFixture;
-              };
+  # The options the bridge touches, precise enough to resolve `mkDefault`
+  # the way the real ones do.
+  bridgeShim = {
+    options = {
+      users.users = lib.mkOption {
+        default = { };
+        type = lib.types.attrsOf (
+          lib.types.submodule {
+            options.isNormalUser = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
             };
-          in
-          sortByUser (findMatchingHomes homes "myhost");
-        expected = [
+          }
+        );
+      };
+      home-manager = lib.genAttrs [ "useGlobalPkgs" "useUserPackages" "extraSpecialArgs" "users" ] (
+        _: lib.mkOption { type = lib.types.raw; }
+      );
+    };
+  };
+  evalBridge =
+    args: modules:
+    (mkEvalModules {
+      shim = bridgeShim;
+      modules = bridge args ++ modules;
+    }).config;
+in
+mkSuite {
+  perHostLib = {
+    "re-merges the host's nixpkgs lib with the namespace lib" =
+      let
+        merged =
+          namespace:
+          perHostLib {
+            effectiveInputs.nixpkgs.lib = lib.extend (_: _: { marker = "host-lib"; });
+            meta = null;
+            importedPurrLib.greet = "hi";
+            inherit namespace;
+            lib = { };
+          };
+      in
+      assertEq
+        {
+          namespaced = {
+            inherit (merged "ns") marker;
+            greet = (merged "ns").ns.greet;
+          };
+          flat = (merged null).greet;
+        }
+        {
+          namespaced = {
+            marker = "host-lib";
+            greet = "hi";
+          };
+          flat = "hi";
+        };
+    "meta.roles.nixpkgs selects the host's lib" =
+      assertEq
+        (perHostLib {
+          effectiveInputs = {
+            nixpkgs.lib = lib.extend (_: _: { marker = "default"; });
+            nixpkgs-alt.lib = lib.extend (_: _: { marker = "alt"; });
+          };
+          meta.roles.nixpkgs = "nixpkgs-alt";
+          importedPurrLib = null;
+          namespace = null;
+          lib = { };
+        }).marker
+        "alt";
+    "falls back to the given lib without a real nixpkgs lib" =
+      let
+        fallback =
+          effectiveInputs:
+          (perHostLib {
+            inherit effectiveInputs;
+            meta = null;
+            importedPurrLib = null;
+            namespace = null;
+            lib.marker = "fallback";
+          }).marker;
+      in
+      assertEq
+        {
+          missing = fallback { };
+          mock = fallback { nixpkgs.lib = { }; };
+        }
+        {
+          missing = "fallback";
+          mock = "fallback";
+        };
+  };
+
+  homeLibFor = {
+    "adds hm to an extensible lib, surviving further extends" =
+      let
+        result = (homeLibFor { lib.hm.marker = "hm"; } lib).extend (_: _: { other = 1; });
+      in
+      assertEq
+        {
+          inherit (result) other;
+          hm = result.hm.marker;
+          base = result ? attrNames;
+        }
+        {
+          other = 1;
+          hm = "hm";
+          base = true;
+        };
+    "a plain attrset is merged with //" =
+      assertEq (homeLibFor { lib.hm.marker = "hm"; } { base = true; })
+        {
+          base = true;
+          hm.marker = "hm";
+        };
+    "no hm in home-manager yields an empty hm" = assertEq (homeLibFor { } { base = true; }).hm { };
+  };
+
+  mkSpecialArgs =
+    let
+      specialArgs =
+        extraArgs:
+        mkSpecialArgs {
+          inherit extraArgs;
+          inputs.real = true;
+          namespace = "ns";
+          lib.marker = "lib";
+          purr.meta = { };
+          system = "x86_64-linux";
+          host = "myhost";
+        };
+    in
+    {
+      "adds host, system and purr to the shared args" = assertEq (specialArgs { }) {
+        inputs.real = true;
+        namespace = "ns";
+        lib.marker = "lib";
+        purr.meta = { };
+        system = "x86_64-linux";
+        host = "myhost";
+      };
+      "purr's own keys win over extraArgs" =
+        assertSubset
+          (specialArgs {
+            namespace = "evil";
+            inputs = "evil";
+            host = "evil";
+            custom = "kept";
+          })
           {
-            user = "alice";
-            path = homeFixture;
+            custom = "kept";
+            namespace = "ns";
+            inputs.real = true;
+            host = "myhost";
+          };
+    };
+
+  mkHomeManagerBridge = {
+    "module list shape" =
+      let
+        count = args: builtins.length (bridge args);
+      in
+      assertEq
+        {
+          none = bridge { matchingHomes = [ ]; };
+          linux = count { };
+          linuxHasHm = builtins.elem hm.nixosModules.home-manager (bridge { });
+          rootOnly = count { matchingHomes = [ (user "root") ]; };
+          darwin = count darwinBridge;
+          darwinHasHm = builtins.elem hm.darwinModules.home-manager (bridge darwinBridge);
+        }
+        {
+          none = [ ];
+          linux = 4;
+          linuxHasHm = true;
+          rootOnly = 3;
+          darwin = 3;
+          darwinHasHm = true;
+        };
+    "creates normal users, except root, that stay overridable" =
+      assertEq
+        (evalBridge {
+          matchingHomes = [
+            (user "alice")
+            (user "bob")
+            (user "root")
+          ];
+        } [ { users.users.bob.isNormalUser = false; } ]).users.users
+        {
+          alice.isNormalUser = true;
+          bob.isNormalUser = false;
+        };
+    "home-manager defaults and extraSpecialArgs" =
+      assertSubset
+        (evalBridge {
+          extraArgs.custom = "kept";
+          homeLib.marker = "home-lib";
+        } [ ]).home-manager
+        {
+          useGlobalPkgs = true;
+          useUserPackages = true;
+          extraSpecialArgs = {
+            custom = "kept";
+            namespace = "ns";
+            system = "x86_64-linux";
+            host = "myhost";
+            purr = {
+              meta.host = "myhost";
+              systemMeta.name = "myhost";
+              lib.marker = "home-lib";
+            };
+          };
+        };
+    "homeConfig merges across modules and stays per user" =
+      let
+        cfg =
+          evalBridge
+            {
+              matchingHomes = [
+                (user "alice")
+                (user "bob")
+              ];
+            }
+            [
+              { purr.users.alice.homeConfig.home.packages = [ "git" ]; }
+              { purr.users.alice.homeConfig.home.stateVersion = "24.11"; }
+              { purr.users.bob.homeConfig.home.packages = [ "cowsay" ]; }
+            ];
+      in
+      assertEq
+        {
+          alice = {
+            inherit (homeOf cfg "alice") packages stateVersion;
+          };
+          bob = (homeOf cfg "bob").packages;
+        }
+        {
+          alice = {
+            packages = [ "git" ];
+            stateVersion = "24.11";
+          };
+          bob = [ "cowsay" ];
+        };
+    "username and homeDirectory default per platform and stay overridable" =
+      let
+        homeFor = args: modules: {
+          inherit (homeOf (evalBridge args modules) "alice") username homeDirectory;
+        };
+      in
+      assertEq
+        {
+          linux = homeFor { } [ ];
+          darwin = homeFor darwinBridge [ ];
+          overridden = homeFor { } [
+            {
+              purr.users.alice.homeConfig.home = {
+                username = "other";
+                homeDirectory = "/srv/other";
+              };
+            }
+          ];
+        }
+        {
+          linux = {
+            username = "alice";
+            homeDirectory = "/home/alice";
+          };
+          darwin = {
+            username = "alice";
+            homeDirectory = "/Users/alice";
+          };
+          overridden = {
+            username = "other";
+            homeDirectory = "/srv/other";
+          };
+        };
+    "extra home modules apply to every user, the home module comes last" =
+      let
+        cfg = evalBridge {
+          matchingHomes = [
+            (user "alice")
+            (user "bob")
+          ];
+          extraHomeModules = [ { home.packages = [ "extra" ]; } ];
+        } [ ];
+      in
+      assertEq
+        {
+          packages = map (u: (homeOf cfg u).packages) [
+            "alice"
+            "bob"
+          ];
+          last = lib.last cfg.home-manager.users.alice.imports;
+        }
+        {
+          packages = [
+            [ "extra" ]
+            [ "extra" ]
+          ];
+          last = homeModule;
+        };
+    "homeConfig concatenates lists from several modules" =
+      assertEq
+        (builtins.sort builtins.lessThan
+          (homeOf (evalBridge { } [
+            { purr.users.alice.homeConfig.home.packages = [ "a" ]; }
+            { purr.users.alice.homeConfig.home.packages = [ "b" ]; }
+          ]) "alice").packages
+        )
+        [
+          "a"
+          "b"
+        ];
+    "homeConfig accepts a function module receiving home arguments" =
+      let
+        cfg = evalBridge { } [
+          {
+            purr.users.alice.homeConfig =
+              { pkgs, osConfig, ... }:
+              {
+                home.packages = [
+                  pkgs.git
+                  osConfig.marker
+                ];
+              };
+          }
+        ];
+      in
+      assertEq
+        (homeWith {
+          pkgs.git = "git-pkg";
+          osConfig.marker = "from-os";
+        } cfg "alice").packages
+        [
+          "git-pkg"
+          "from-os"
+        ];
+    "homeConfig supports imports" =
+      assertEq
+        (homeOf (evalBridge { } [
+          { purr.users.alice.homeConfig.imports = [ { home.stateVersion = "24.11"; } ]; }
+        ]) "alice").stateVersion
+        "24.11";
+    "homeConfig honours mkIf" =
+      assertEq
+        (homeOf (evalBridge { } [
+          { purr.users.alice.homeConfig = lib.mkIf true { home.packages = [ "on" ]; }; }
+          { purr.users.alice.homeConfig.home.packages = lib.mkIf false [ "off" ]; }
+          {
+            purr.users.alice.homeConfig =
+              { config, ... }:
+              {
+                home.stateVersion = lib.mkIf (config.home.username == "alice") "24.11";
+              };
+          }
+        ]) "alice")
+        {
+          username = "alice";
+          homeDirectory = "/home/alice";
+          packages = [ "on" ];
+          stateVersion = "24.11";
+        };
+    "homeConfig resolves mkDefault and mkForce priorities across modules" =
+      assertSubset
+        (homeOf (evalBridge { } [
+          {
+            purr.users.alice.homeConfig.home = {
+              stateVersion = lib.mkDefault "default";
+              homeDirectory = lib.mkForce "/forced";
+              packages = [ "dropped" ];
+            };
           }
           {
-            user = "charlie";
-            path = homeFixture;
+            purr.users.alice.homeConfig.home = {
+              stateVersion = "plain";
+              homeDirectory = "/plain";
+              packages = lib.mkForce [ "forced" ];
+            };
+          }
+        ]) "alice")
+        {
+          stateVersion = "plain";
+          homeDirectory = "/forced";
+          packages = [ "forced" ];
+        };
+    "homeConfig rejects a non-module value" =
+      assertThrows
+        (homeOf (evalBridge { } [ { purr.users.alice.homeConfig = "nope"; } ]) "alice").packages;
+  };
+
+  purrUsers =
+    let
+      noHm = mkMockInputs {
+        eval = true;
+        home-manager = null;
+      };
+      configure = users: {
+        extraModules.nixos = [
+          {
+            purr.users = lib.genAttrs users (_: {
+              homeConfig.home.packages = [ "x" ];
+            });
           }
         ];
       };
-      "no matching homes yields empty list" = {
-        expr = findMatchingHomes {
-          "x86_64-linux"."alice@other" = homeFixture;
-        } "myhost";
-        expected = [ ];
-      };
-      "empty discoveredHomes yields empty list" = {
-        expr = findMatchingHomes { } "myhost";
-        expected = [ ];
-      };
+      ignored =
+        host: user:
+        "purr.users.${user} is configured on host '${host}', but no matching home was linked for '${user}'; its homeConfig is ignored";
+    in
+    {
+      "is declared on a host without homes or home-manager" =
+        assertEq
+          {
+            unset = (linuxHost { inputs = noHm; }).config.purr.users;
+            set =
+              builtins.attrNames
+                (linuxHost ({ inputs = noHm; } // configure [ "alice" ])).config.purr.users;
+            darwin = (darwinHost { inputs = noHm; }).config.purr.users;
+          }
+          {
+            unset = { };
+            set = [ "alice" ];
+            darwin = { };
+          };
+      "warns for a configured user without a linked home" =
+        assertEq (withHome (configure [ "ghost" ])).config.warnings
+          [ (ignored "myhost" "ghost") ];
+      "warns once per unlinked user, also on darwin and without home-manager" =
+        assertEq
+          {
+            darwin =
+              (darwinHost {
+                extraModules.darwin = [ { purr.users.ghost.homeConfig = { }; } ];
+              }).config.warnings;
+            noHm =
+              (withHome (
+                {
+                  inputs = noHm;
+                }
+                // configure [
+                  "alice"
+                  "ghost"
+                ]
+              )).config.warnings;
+          }
+          {
+            darwin = [ (ignored "mac1" "ghost") ];
+            noHm = [
+              (ignored "myhost" "alice")
+              (ignored "myhost" "ghost")
+            ];
+          };
+      "does not warn for linked users or unconfigured hosts" =
+        assertEq
+          {
+            linked = (withHome (configure [ "alice" ])).config.warnings;
+            unconfigured = (linuxHost { }).config.warnings;
+          }
+          {
+            linked = [ ];
+            unconfigured = [ ];
+          };
     };
-  };
 
-  # ---- imagesFromConfigs ----
-  imagesFromConfigs = {
-    tests = {
-      "extracts declared image formats from imageRecipes" = {
-        expr = imagesFromConfigs {
-          host = {
-            cfg = {
-              config.system.build.images.iso = "iso-drv";
-            };
-            images = [ "iso" ];
-            system = "x86_64-linux";
-          };
-        } null;
-        expected = {
-          host = {
-            iso = "iso-drv";
-          };
-        };
-      };
-      "structure is lazy: enumerating names does not force the config" = {
-        expr =
-          let
-            result = imagesFromConfigs {
-              host = {
-                cfg = {
-                  config.system.build.images.iso = "iso-drv";
-                };
-                images = [
-                  "iso"
-                  "qemu"
-                ];
-                system = "x86_64-linux";
-              };
-            } null;
-          in
-          {
-            names = builtins.attrNames result.host;
-            iso = result.host.iso;
-          };
-        expected = {
-          names = [
-            "iso"
-            "qemu"
-          ];
-          iso = "iso-drv";
-        };
-      };
-      "declared format missing from config throws on force" = {
-        expr =
-          let
-            result = imagesFromConfigs {
-              host = {
-                cfg = {
-                  config.system.build.images.iso = "iso-drv";
-                };
-                images = [ "qemu" ];
-                system = "x86_64-linux";
-              };
-            } null;
-          in
-          builtins.tryEval result.host.qemu;
-        expected = {
-          success = false;
-          value = false;
-        };
-      };
-      "skips hosts with no declared images" = {
-        expr = imagesFromConfigs {
-          host = {
-            cfg = { };
-            images = [ ];
-            system = "x86_64-linux";
-          };
-        } null;
-        expected = { };
-      };
-      "filters imageRecipes by system" = {
-        expr =
-          let
-            recipes = {
-              x86 = {
-                cfg = {
-                  config.system.build.images.iso = "iso-x86";
-                };
-                images = [ "iso" ];
-                system = "x86_64-linux";
-              };
-              arm = {
-                cfg = {
-                  config.system.build.images.iso = "iso-arm";
-                };
-                images = [ "iso" ];
-                system = "aarch64-linux";
-              };
-            };
-            filtered = imagesFromConfigs recipes [ "x86_64-linux" ];
-          in
-          {
-            hasX86 = filtered ? x86;
-            hasArm = filtered ? arm;
-            iso = filtered.x86.iso;
-          };
-        expected = {
-          hasX86 = true;
-          hasArm = false;
-          iso = "iso-x86";
-        };
-      };
-      "empty imageRecipes yields empty attrset" = {
-        expr = imagesFromConfigs { } null;
-        expected = { };
-      };
-    };
-  };
-
-  # ---- buildHomeConfigs ----
-  buildHomeConfigs = {
-    tests = {
-      "returns empty when no home-manager input" = {
-        expr = buildHomeConfigs {
-          discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-          inputs = { };
-        };
-        expected = { };
-      };
-      "returns empty when no homes are discovered" = {
-        expr = buildHomeConfigs {
-          discoveredHomes = { };
-          inputs.home-manager = homeManagerInput;
-        };
-        expected = { };
-      };
-      "keys the result by user@host" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs.home-manager = homeManagerInput;
-            };
-          in
-          {
-            hasAlice = result ? "alice@myhost";
-            key = builtins.head (builtins.attrNames result);
-          };
-        expected = {
-          hasAlice = true;
-          key = "alice@myhost";
-        };
-      };
-      "injects purr metadata into extraSpecialArgs" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs.home-manager = homeManagerInput;
-            };
-            purr = result."alice@myhost".extraSpecialArgs.purr;
-          in
-          {
-            fields = builtins.removeAttrs purr [ "lib" ];
-            hasLib = purr ? lib;
-            libHasAttrNames = purr.lib ? attrNames;
-          };
-        expected = {
-          fields = {
-            meta = {
-              arch = "x86_64";
-              archFormat = "x86_64-linux";
-              format = "linux";
-              host = "myhost";
-              isDarwin = false;
-              isLinux = true;
-              system = "x86_64-linux";
-              user = "alice";
-            };
-            systemMeta = null;
-            systemMetas = { };
-          };
-          hasLib = true;
-          libHasAttrNames = true;
-        };
-      };
-      "carries namespace system inputs and merged lib in extraSpecialArgs" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs.home-manager = homeManagerInput;
-              namespace = "my-ns";
-            };
-            args = result."alice@myhost".extraSpecialArgs;
-          in
-          {
-            inherit (args) namespace;
-            inherit (args) system;
-            hasInputs = args ? inputs;
-            hasLib = args ? lib;
-            libMarker = args.lib ? attrNames;
-            noPurrLib = !(args ? purrLib);
-          };
-        expected = {
-          namespace = "my-ns";
-          system = "x86_64-linux";
-          hasInputs = true;
-          hasLib = true;
-          libMarker = true;
-          noPurrLib = true;
-        };
-      };
-      "auto-injects home.username and homeDirectory on linux" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs.home-manager = homeManagerInput;
-            };
-            inject = builtins.head result."alice@myhost".modules;
-          in
-          {
-            username = inject.home.username.content;
-            homeDirectory = inject.home.homeDirectory.content;
-          };
-        expected = {
-          username = "alice";
-          homeDirectory = "/home/alice";
-        };
-      };
-      "auto-injects darwin homeDirectory" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes = {
-                "aarch64-darwin"."alice@macbook" = homeFixture;
-                "x86_64-linux"."alice@myhost" = homeFixture;
-              };
-              inputs.home-manager = homeManagerInput;
-            };
-            darwin = builtins.head result."alice@macbook".modules;
-            linux = builtins.head result."alice@myhost".modules;
-          in
-          {
-            darwinHomeDirectory = darwin.home.homeDirectory.content;
-            linuxHomeDirectory = linux.home.homeDirectory.content;
-          };
-        expected = {
-          darwinHomeDirectory = "/Users/alice";
-          linuxHomeDirectory = "/home/alice";
-        };
-      };
-      "autoInject false omits the injection module" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs.home-manager = homeManagerInput;
-              autoInject = false;
-            };
-            modules = result."alice@myhost".modules;
-          in
-          {
-            count = builtins.length modules;
-            first = builtins.head modules;
-          };
-        expected = {
-          count = 1;
-          first = homeFixture;
-        };
-      };
-      "merges extraModules.home into modules" = {
-        expr =
-          let
-            extraMod = {
-              home.extra = true;
-            };
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs.home-manager = homeManagerInput;
-              extraModules.home = [ extraMod ];
-            };
-          in
-          builtins.elem extraMod result."alice@myhost".modules;
-        expected = true;
-      };
-      "accepts homeManager as alias input" = {
-        expr =
-          let
-            inputs = {
-              homeManager = homeManagerInput;
-              nixpkgs = { };
-            };
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inherit inputs;
-            };
-          in
-          {
-            hasAlice = result ? "alice@myhost";
-            user = result."alice@myhost".extraSpecialArgs.purr.meta.user;
-          };
-        expected = {
-          hasAlice = true;
-          user = "alice";
-        };
-      };
-      "purr.systemMeta back-links to the matching system meta" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              inputs.home-manager = homeManagerInput;
-            };
-          in
-          result."alice@myhost".extraSpecialArgs.purr.systemMeta;
-        expected = {
-          arch = "x86_64";
-          archFormat = "x86_64-linux";
-          deployable = true;
-          format = "linux";
-          homes = [
-            {
-              user = "alice";
-              host = "myhost";
-            }
-          ];
-          images = [ ];
-          isDarwin = false;
-          isLinux = true;
-          name = "myhost";
-          host = "myhost";
-          system = "x86_64-linux";
-        };
-      };
-      "purr.systemMeta is null without a matching system" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@somewhere" = homeFixture;
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              inputs.home-manager = homeManagerInput;
-            };
-          in
-          result."alice@somewhere".extraSpecialArgs.purr.systemMeta;
-        expected = null;
-      };
-      "purr.systemMetas carries the registry into homes" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              discoveredSystems."x86_64-linux" = {
-                myhost = sysLinuxFixture;
-                other = sysLinuxFixture;
-              };
-              inputs.home-manager = homeManagerInput;
-            };
-            purr = result."alice@myhost".extraSpecialArgs.purr;
-          in
-          {
-            keys = builtins.attrNames purr.systemMetas;
-            self = purr.systemMetas.myhost.name;
-            other = purr.systemMetas.other.name;
-          };
-        expected = {
-          keys = [
-            "myhost"
-            "other"
-          ];
-          self = "myhost";
-          other = "other";
-        };
-      };
-    };
-  };
-
-  # ---- buildSystemConfigs ----
   buildSystemConfigs = {
-    tests = {
-      "exposes linux hosts under nixosConfigurations" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-          in
-          {
-            outputKeys = builtins.attrNames result;
-            hostSystem = result.nixosConfigurations.myhost.system;
-          };
-        expected = {
-          outputKeys = [
-            "configSystems"
-            "imageRecipes"
-            "nixosConfigurations"
-          ];
-          hostSystem = "x86_64-linux";
-        };
-      };
-      "exposes darwin hosts under darwinConfigurations" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."aarch64-darwin".mac1 = sysDarwinFixture;
-              discoveredHomes = { };
-              inputs = darwinInputs;
-            };
-          in
-          {
-            outputKeys = builtins.attrNames result;
-            hostSystem = result.darwinConfigurations.mac1.system;
-          };
-        expected = {
-          outputKeys = [
-            "configSystems"
-            "darwinConfigurations"
-            "imageRecipes"
-          ];
-          hostSystem = "aarch64-darwin";
-        };
-      };
-      "accepts darwin as alias input for nix-darwin" = {
-        expr =
-          let
-            inputs = {
-              darwin.lib.darwinSystem =
-                {
-                  modules,
-                  system,
-                  specialArgs,
-                }:
-                {
-                  inherit modules specialArgs system;
-                };
-              nixpkgs.lib = { };
-            };
-            result = buildSystemConfigs {
-              discoveredSystems."aarch64-darwin".mac1 = sysDarwinFixture;
-              discoveredHomes = { };
-              inherit inputs;
-            };
-          in
-          result ? darwinConfigurations;
-        expected = true;
-      };
-      "passes purr metadata to linux specialArgs" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-          in
-          result.nixosConfigurations.myhost.specialArgs.purr;
-        expected = {
-          meta = {
-            arch = "x86_64";
-            archFormat = "x86_64-linux";
-            deployable = true;
-            format = "linux";
-            homes = [ ];
-            images = [ ];
-            isDarwin = false;
-            isLinux = true;
-            name = "myhost";
-            host = "myhost";
-            system = "x86_64-linux";
-          };
-          systemMetas = {
-            myhost = {
-              arch = "x86_64";
-              archFormat = "x86_64-linux";
-              deployable = true;
-              format = "linux";
-              homes = [ ];
-              images = [ ];
-              isDarwin = false;
-              isLinux = true;
-              name = "myhost";
-              host = "myhost";
-              system = "x86_64-linux";
-            };
+    "hosts land in the output key of their format" =
+      let
+        result = buildSystems {
+          discoveredSystems = {
+            x86_64-linux.myhost = linux;
+            aarch64-darwin.mac1 = darwin;
           };
         };
-      };
-      "passes purr metadata to darwin specialArgs" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."aarch64-darwin".mac1 = sysDarwinFixture;
-              discoveredHomes = { };
-              inputs = darwinInputs;
-            };
-          in
-          result.darwinConfigurations.mac1.specialArgs.purr;
-        expected = {
-          meta = {
-            arch = "aarch64";
-            archFormat = "aarch64-darwin";
-            deployable = true;
-            format = "darwin";
-            homes = [ ];
-            images = [ ];
-            isDarwin = true;
-            isLinux = false;
-            name = "mac1";
-            host = "mac1";
-            system = "aarch64-darwin";
-          };
-          systemMetas = {
-            mac1 = {
-              arch = "aarch64";
-              archFormat = "aarch64-darwin";
-              deployable = true;
-              format = "darwin";
-              homes = [ ];
-              images = [ ];
-              isDarwin = true;
-              isLinux = false;
-              name = "mac1";
-              host = "mac1";
-              system = "aarch64-darwin";
-            };
-          };
+      in
+      assertSubset result {
+        nixosConfigurations.myhost = {
+          _type = "nixosSystem";
+          system = "x86_64-linux";
+        };
+        darwinConfigurations.mac1 = {
+          _type = "darwinSystem";
+          system = "aarch64-darwin";
         };
       };
-      "purr.systemMetas registers all discovered hosts and includes self" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems = {
-                "x86_64-linux" = {
-                  myhost = sysLinuxFixture;
-                  other = sysLinuxFixture;
-                };
-                "aarch64-darwin".mac1 = sysDarwinFixture;
+    "the output keys are configs plus the metadata keys" =
+      assertAttrNames (buildSystems { discoveredSystems.x86_64-linux.myhost = linux; })
+        [
+          "configSystems"
+          "imageRecipes"
+          "nixosConfigurations"
+        ];
+    "no systems yields only the metadata keys" = assertEq (buildSystems { discoveredSystems = { }; }) {
+      configSystems = { };
+      imageRecipes = { };
+    };
+    "inputs.darwin works as the nix-darwin input" =
+      assertEq
+        (darwinHost {
+          inputs = mkMockInputs {
+            eval = true;
+            nix-darwin = null;
+            darwin = mkMockDarwin { eval = true; };
+          };
+        })._type
+        "darwinSystem";
+    "a darwin host without nix-darwin throws" =
+      assertThrows
+        (darwinHost {
+          inputs = mkMockInputs {
+            eval = true;
+            nix-darwin = null;
+          };
+        })._type;
+    "configSystems maps hosts to their system per output key" =
+      assertEq
+        (buildSystems {
+          discoveredSystems = {
+            x86_64-linux.alpha = linux;
+            aarch64-linux.beta = linux;
+            aarch64-darwin.gamma = darwin;
+          };
+        }).configSystems
+        {
+          nixosConfigurations = {
+            alpha = "x86_64-linux";
+            beta = "aarch64-linux";
+          };
+          darwinConfigurations.gamma = "aarch64-darwin";
+        };
+    "purr.meta and purr.systemMetas reach specialArgs" =
+      let
+        macMeta = metaFor {
+          name = "mac1";
+          arch = "aarch64";
+          format = "darwin";
+        };
+      in
+      assertEq
+        {
+          linux = (linuxHost { }).specialArgs.purr;
+          darwin = (darwinHost { }).specialArgs.purr;
+        }
+        {
+          linux = {
+            meta = metaFor { name = "myhost"; };
+            systemMetas.myhost = metaFor { name = "myhost"; };
+          };
+          darwin = {
+            meta = macMeta;
+            systemMetas.mac1 = macMeta;
+          };
+        };
+    "systemMetas covers every host and holds no config values" =
+      let
+        registry =
+          (buildSystems {
+            discoveredSystems = {
+              x86_64-linux = {
+                myhost = linux;
+                other = linux;
               };
-              discoveredHomes = { };
-              inputs = nixosInputs;
+              aarch64-darwin.mac1 = darwin;
             };
-            registry = result.nixosConfigurations.myhost.specialArgs.purr.systemMetas;
-          in
-          {
-            keys = builtins.attrNames registry;
-            self = registry.myhost.name;
-            other = registry.other.name;
-            darwin = registry.mac1.name;
-            hasNoValue = !(registry ? myhost.value) && !(registry ? myhost.cfg);
-          };
-        expected = {
-          keys = [
+          }).nixosConfigurations.myhost.specialArgs.purr.systemMetas;
+      in
+      assertEq
+        {
+          names = builtins.attrNames registry;
+          configs = builtins.filter (m: m ? value || m ? cfg) (builtins.attrValues registry);
+        }
+        {
+          names = [
             "mac1"
             "myhost"
             "other"
           ];
-          self = "myhost";
-          other = "other";
-          darwin = "mac1";
-          hasNoValue = true;
+          configs = [ ];
         };
-      };
-      "passes system host namespace and inputs to specialArgs" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              namespace = "my-ns";
-            };
-            spec = result.nixosConfigurations.myhost.specialArgs;
-          in
-          {
-            inherit (spec) host;
-            inherit (spec) namespace;
-            inherit (spec) system;
-            hasInputs = spec ? inputs;
-            hasLib = spec ? lib;
-          };
-        expected = {
+    "specialArgs carry host, system, namespace, inputs and the merged lib" =
+      let
+        spec =
+          (linuxHost {
+            namespace = "ns";
+            importedPurrLib.greet = "hi";
+          }).specialArgs;
+      in
+      assertEq
+        {
+          inherit (spec) host namespace system;
+          inputs = builtins.attrNames spec.inputs;
+          greet = spec.lib.ns.greet;
+        }
+        {
           host = "myhost";
-          namespace = "my-ns";
+          namespace = "ns";
           system = "x86_64-linux";
-          hasInputs = true;
-          hasLib = true;
+          inputs = [
+            "home-manager"
+            "nix-darwin"
+            "nixpkgs"
+          ];
+          greet = "hi";
         };
-      };
-      "auto-injects networking.hostName" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-            firstModule = builtins.head result.nixosConfigurations.myhost.modules;
-          in
-          firstModule.networking.hostName.content;
-        expected = "myhost";
-      };
-      "autoInject false skips hostName injection" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              autoInject = false;
-            };
-            modules = result.nixosConfigurations.myhost.modules;
-          in
-          {
-            noHostNameModule = builtins.filter (m: builtins.isAttrs m && m ? networking) modules == [ ];
-            metaInjected = result.nixosConfigurations.myhost.specialArgs.purr.meta.images == [ ];
-          };
-        expected = {
-          noHostNameModule = true;
-          metaInjected = true;
+    "autoInject sets a hostname that stays overridable" =
+      let
+        hostName = args: (linuxHost args).config.networking.hostName;
+      in
+      assertEq
+        {
+          default = hostName { };
+          overridden = hostName { extraModules.nixos = [ { networking.hostName = "custom"; } ]; };
+          off = hostName { autoInject = false; };
+        }
+        {
+          default = "myhost";
+          overridden = "custom";
+          off = null;
         };
-      };
-      "injects nixpkgsConfig as a default-priority nixpkgs.config module" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              nixpkgsConfig = {
-                allowUnfree = true;
-                permittedInsecurePackages = [ "bad-1.0" ];
-              };
-            };
-            modules = result.nixosConfigurations.myhost.modules;
-            nixpkgsMod = builtins.head (builtins.filter (m: builtins.isAttrs m && m ? nixpkgs) modules);
-          in
-          {
-            config = nixpkgsMod.nixpkgs.config;
-            overlays = nixpkgsMod.nixpkgs.overlays;
-            configWrapped = nixpkgsMod.nixpkgs.config._type or null;
-            overlaysWrapped = nixpkgsMod.nixpkgs.overlays._type or null;
-          };
-        expected = {
+    "nixpkgsConfig and sharedOverlays merge with the host's own" =
+      let
+        nixpkgs =
+          (linuxHost {
+            nixpkgsConfig.allowUnfree = true;
+            sharedOverlays = [ "shared" ];
+            extraModules.nixos = [
+              {
+                nixpkgs.config.allowBroken = true;
+                nixpkgs.overlays = [ "own" ];
+              }
+            ];
+          }).config.nixpkgs;
+      in
+      assertEq
+        {
+          inherit (nixpkgs) config;
+          overlays = builtins.sort builtins.lessThan nixpkgs.overlays;
+        }
+        {
           config = {
             allowUnfree = true;
-            permittedInsecurePackages = [ "bad-1.0" ];
+            allowBroken = true;
           };
-          overlays = [ ];
-          configWrapped = null;
-          overlaysWrapped = null;
+          overlays = [
+            "own"
+            "shared"
+          ];
         };
-      };
-      "injects sharedOverlays as a default-priority nixpkgs.overlays module" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              sharedOverlays = [
-                "overlay1"
-                "overlay2"
-              ];
-            };
-            modules = result.nixosConfigurations.myhost.modules;
-            nixpkgsMod = builtins.head (builtins.filter (m: builtins.isAttrs m && m ? nixpkgs) modules);
-          in
-          nixpkgsMod.nixpkgs.overlays;
-        expected = [
-          "overlay1"
-          "overlay2"
-        ];
-      };
-      "injects extraModules.nixos into linux configs" = {
-        expr =
-          let
-            extraMod = {
-              services.extra = true;
-            };
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              extraModules.nixos = [ extraMod ];
-            };
-          in
-          builtins.elem extraMod result.nixosConfigurations.myhost.modules;
-        expected = true;
-      };
-      "does not inject darwin extras into linux configs" = {
-        expr =
-          let
-            extraMod = {
-              services.extra = true;
-            };
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              extraModules.darwin = [ extraMod ];
-            };
-          in
-          builtins.elem extraMod result.nixosConfigurations.myhost.modules;
-        expected = false;
-      };
-      "injects extraModules.darwin into darwin configs" = {
-        expr =
-          let
-            extraMod = {
-              services.extra = true;
-            };
-            result = buildSystemConfigs {
-              discoveredSystems."aarch64-darwin".mac1 = sysDarwinFixture;
-              discoveredHomes = { };
-              inputs = darwinInputs;
-              extraModules.darwin = [ extraMod ];
-            };
-          in
-          builtins.elem extraMod result.darwinConfigurations.mac1.modules;
-        expected = true;
-      };
-      "exposes image hosts in imageRecipes and excludes image-only hosts" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux" = {
-                isobuilder = sysImageFixture;
-                isodeploy = sysImageDeployableFixture;
-                myhost = sysLinuxFixture;
-              };
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-            recipe = result.imageRecipes.isobuilder;
-          in
-          {
-            hasIsoBuilder = result.nixosConfigurations ? isobuilder;
-            hasIsoDeploy = result.nixosConfigurations ? isodeploy;
-            hasMyhost = result.nixosConfigurations ? myhost;
-            imageHosts = builtins.attrNames result.imageRecipes;
-            recipeSystem = recipe.system;
-            recipeImages = recipe.images;
-            recipeCfgIsAttrs = builtins.isAttrs recipe.cfg;
-            recipeCfgSystem = recipe.cfg.system;
+    "extraModules go to their own format, before the host module" =
+      let
+        extra.services.openssh.enable = true;
+        ssh = host: host.config.services.openssh.enable;
+      in
+      assertEq
+        {
+          linux = ssh (linuxHost {
+            extraModules.nixos = [ extra ];
+          });
+          linuxIgnoresDarwin = ssh (linuxHost {
+            extraModules.darwin = [ extra ];
+          });
+          darwin = ssh (darwinHost {
+            extraModules.darwin = [ extra ];
+          });
+          darwinIgnoresNixos = ssh (darwinHost {
+            extraModules.nixos = [ extra ];
+          });
+          last = lib.last (linuxHost { extraModules.nixos = [ extra ]; }).modules;
+        }
+        {
+          linux = true;
+          linuxIgnoresDarwin = false;
+          darwin = true;
+          darwinIgnoresNixos = false;
+          last = linux;
+        };
+    "image hosts are in imageRecipes; image-only ones are not deployed" =
+      let
+        result = buildSystems {
+          discoveredSystems.x86_64-linux = {
+            isobuilder = image;
+            isodeploy = fx "image-deployable";
+            myhost = linux;
           };
-        expected = {
-          hasIsoBuilder = false;
-          hasIsoDeploy = true;
-          hasMyhost = true;
-          imageHosts = [
+        };
+      in
+      assertEq
+        {
+          configs = builtins.attrNames result.nixosConfigurations;
+          recipes = builtins.attrNames result.imageRecipes;
+          recipe = {
+            inherit (result.imageRecipes.isobuilder) system images;
+            iso = result.imageRecipes.isobuilder.cfg.config.system.build.images.iso;
+          };
+        }
+        {
+          configs = [
+            "isodeploy"
+            "myhost"
+          ];
+          recipes = [
             "isobuilder"
             "isodeploy"
           ];
-          recipeSystem = "x86_64-linux";
-          recipeImages = [ "iso" ];
-          recipeCfgIsAttrs = true;
-          recipeCfgSystem = "x86_64-linux";
-        };
-      };
-      "empty discoveredSystems yields only metadata keys" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems = { };
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-          in
-          {
-            outputKeys = builtins.attrNames result;
-            inherit (result) imageRecipes;
+          recipe = {
+            system = "x86_64-linux";
+            images = [ "iso" ];
+            iso = "iso-drv";
           };
-        expected = {
-          outputKeys = [
-            "configSystems"
-            "imageRecipes"
-          ];
-          imageRecipes = { };
         };
-      };
-      "auto-creates users.users for non-root linked homes" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes."x86_64-linux" = {
-                "alice@myhost" = homeFixture;
-                "bob@myhost" = homeFixture;
-              };
-              inputs = nixosWithHmInputs;
-            };
-            modules = result.nixosConfigurations.myhost.modules;
-            userMods = builtins.filter (m: builtins.isAttrs m && m ? users) modules;
-          in
-          builtins.attrNames (builtins.head userMods).users.users;
-        expected = [
-          "alice"
-          "bob"
+    "a lone image-only host leaves no nixosConfigurations" =
+      assertAttrNames (buildSystems { discoveredSystems.x86_64-linux.myhost = image; })
+        [
+          "configSystems"
+          "imageRecipes"
         ];
-      };
-      "excludes root from users.users auto-creation" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes."x86_64-linux"."root@myhost" = homeFixture;
-              inputs = nixosWithHmInputs;
+    "darwin images are ignored" =
+      assertEq
+        (buildSystems {
+          discoveredSystems.aarch64-darwin.mac1 = darwin;
+          hostsMeta.mac1.images = [ "iso" ];
+        }).imageRecipes
+        { };
+  };
+
+  homeBridge = {
+    "a linked home gets the hm module, a user and its home config" =
+      let
+        cfg = withHome { };
+      in
+      assertEq
+        {
+          hmModule = builtins.elem inputs.home-manager.nixosModules.home-manager cfg.modules;
+          users = builtins.attrNames cfg.config.users.users;
+          homes = builtins.attrNames cfg.config.home-manager.users;
+          inherit (homeOf cfg.config "alice") username homeDirectory;
+          last = lib.last cfg.config.home-manager.users.alice.imports;
+        }
+        {
+          hmModule = true;
+          users = [ "alice" ];
+          homes = [ "alice" ];
+          username = "alice";
+          homeDirectory = "/home/alice";
+          last = homeModule;
+        };
+    "root is bridged without a user, other hosts' homes are not bridged" =
+      let
+        cfg = linuxHost {
+          discoveredHomes.x86_64-linux = {
+            "alice@myhost" = homeModule;
+            "root@myhost" = homeModule;
+            "carol@other" = homeModule;
+          };
+        };
+      in
+      assertEq
+        {
+          users = builtins.attrNames cfg.config.users.users;
+          homes = builtins.attrNames cfg.config.home-manager.users;
+        }
+        {
+          users = [ "alice" ];
+          homes = [
+            "alice"
+            "root"
+          ];
+        };
+    "darwin hosts are bridged without users.users" =
+      let
+        cfg = darwinHost { discoveredHomes.aarch64-darwin."alice@mac1" = homeModule; };
+      in
+      assertEq
+        {
+          inherit (cfg.config.users) users;
+          hmModule = builtins.elem inputs.home-manager.darwinModules.home-manager cfg.modules;
+          inherit (homeOf cfg.config "alice") homeDirectory;
+        }
+        {
+          users = { };
+          hmModule = true;
+          homeDirectory = "/Users/alice";
+        };
+    "purr.meta.homes lists the homes of every architecture" =
+      assertEq
+        (builtins.sort (a: b: a.user < b.user)
+          (linuxHost {
+            discoveredHomes = {
+              x86_64-linux."alice@myhost" = homeModule;
+              aarch64-linux."bob@myhost" = homeModule;
             };
-            modules = result.nixosConfigurations.myhost.modules;
-            userMods = builtins.filter (m: builtins.isAttrs m && m ? users) modules;
-          in
-          userMods == [ ];
-        expected = true;
-      };
-      "does not auto-create users.users for darwin homes" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."aarch64-darwin".mac1 = sysDarwinFixture;
-              discoveredHomes."aarch64-darwin"."alice@mac1" = homeFixture;
-              inputs = darwinWithHmInputs;
-            };
-            modules = result.darwinConfigurations.mac1.modules;
-            userMods = builtins.filter (m: builtins.isAttrs m && m ? users) modules;
-          in
-          userMods == [ ];
-        expected = true;
-      };
-      "purr.homes lists linked homes" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = {
-                "x86_64-linux"."alice@myhost" = homeFixture;
-                "aarch64-linux"."bob@myhost" = homeFixture;
-              };
-              inputs = nixosWithHmInputs;
-            };
-          in
-          sortByUser result.nixosConfigurations.myhost.specialArgs.purr.meta.homes;
-        expected = [
+          }).specialArgs.purr.meta.homes
+        )
+        [
           {
             host = "myhost";
             user = "alice";
@@ -1045,704 +938,711 @@ in
             user = "bob";
           }
         ];
+    "without home-manager nothing is bridged" =
+      let
+        cfg = withHome {
+          inputs = mkMockInputs {
+            eval = true;
+            home-manager = null;
+          };
+        };
+      in
+      assertEq
+        {
+          homes = cfg.specialArgs.purr.meta.homes;
+          users = cfg.config.users.users;
+          bridged = cfg.config.home-manager.users;
+        }
+        {
+          homes = [ ];
+          users = { };
+          bridged = { };
+        };
+    "extraModules.home and purr.users.<name>.homeConfig reach the home" =
+      let
+        cfg = withHome {
+          extraModules = {
+            home = [ { home.packages = [ "extra" ]; } ];
+            nixos = [ { purr.users.alice.homeConfig.home.stateVersion = "24.11"; } ];
+          };
+        };
+      in
+      assertSubset (homeOf cfg.config "alice") {
+        packages = [ "extra" ];
+        stateVersion = "24.11";
       };
-      "wires the home-manager bridge module" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs = nixosWithHmInputs;
-            };
-            modules = result.nixosConfigurations.myhost.modules;
-            wrapper = builtins.head (builtins.filter (m: builtins.isFunction m) modules);
-            linked = wrapper {
-              config = {
-                purr.users.alice.homeConfig = {
-                  home.packages = [ "cowsay" ];
-                };
-              };
-              inherit lib;
-            };
-          in
-          linked."home-manager".users.alice.imports;
-        expected = [
-          {
-            config = {
-              home.packages = [ "cowsay" ];
-            };
-          }
-          {
-            _module.args.user = "alice";
-            home.username = lib.mkDefault "alice";
-            home.homeDirectory = lib.mkDefault "/home/alice";
-          }
-          homeFixture
-        ];
-      };
-    };
+    "bridged homes see the host data and purr.lib, but no lib override" =
+      let
+        args =
+          (withHome {
+            namespace = "ns";
+            importedPurrLib.greet = "hi";
+            extraArgs.custom = "kept";
+          }).config.home-manager.extraSpecialArgs;
+      in
+      assertEq
+        {
+          inherit (args)
+            host
+            namespace
+            system
+            custom
+            ;
+          systemMeta = args.purr.systemMeta.name;
+          registry = builtins.attrNames args.purr.systemMetas;
+          greet = args.purr.lib.ns.greet;
+          hasLib = args ? lib;
+        }
+        {
+          host = "myhost";
+          namespace = "ns";
+          system = "x86_64-linux";
+          custom = "kept";
+          systemMeta = "myhost";
+          registry = [ "myhost" ];
+          greet = "hi";
+          hasLib = false;
+        };
+    "bridged purr.meta is home-shaped, purr.systemMeta is the full host meta" =
+      let
+        inherit ((withHome { hostsMeta.myhost.tier = "gold"; }).config.home-manager.extraSpecialArgs)
+          purr
+          ;
+      in
+      assertEq
+        {
+          metaKeys = builtins.attrNames purr.meta;
+          inherit (purr) meta systemMeta;
+        }
+        {
+          metaKeys = [
+            "arch"
+            "archFormat"
+            "format"
+            "host"
+            "isDarwin"
+            "isLinux"
+            "system"
+          ];
+          meta = {
+            host = "myhost";
+            arch = "x86_64";
+            archFormat = "x86_64-linux";
+            format = "linux";
+            system = "x86_64-linux";
+            isDarwin = false;
+            isLinux = true;
+          };
+          systemMeta = metaFor { name = "myhost"; } // {
+            tier = "gold";
+            homes = [
+              {
+                user = "alice";
+                host = "myhost";
+              }
+            ];
+          };
+        };
   };
 
-  # ---- host meta (meta.nix / hostsMeta config) ----
-  hostMeta = {
-    tests = {
-      "meta.nix images and custom keys flow into purr.meta and imageRecipes" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysImageFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-            meta = result.imageRecipes.myhost.cfg.specialArgs.purr.meta;
-            recipe = result.imageRecipes.myhost;
-          in
+  hostMeta =
+    let
+      metaOf =
+        recipes: name: args:
+        (buildSystems ({ discoveredSystems.x86_64-linux.${name} = recipes; } // args))
+        .imageRecipes.${name}.cfg.specialArgs.purr.meta;
+    in
+    {
+      "meta.nix images make a host image-only and reach purr.meta" =
+        assertSubset (metaOf image "myhost" { })
           {
-            inherit (meta)
-              arch
-              deployable
-              format
-              images
-              isLinux
-              name
-              system
-              ;
-            cfgImages = recipe.images;
+            images = [ "iso" ];
+            deployable = false;
+            name = "myhost";
+            system = "x86_64-linux";
           };
-        expected = {
-          images = [ "iso" ];
-          deployable = false;
-          name = "myhost";
-          arch = "x86_64";
-          format = "linux";
-          system = "x86_64-linux";
-          isLinux = true;
-          cfgImages = [ "iso" ];
-        };
+      "meta.nix functions get their arguments" = assertSubset (metaOf (fx "meta-function") "myhost" { }) {
+        images = [ "iso" ];
+        tier = "from-function-x86_64";
       };
-      "meta.nix function receives inputs and structural args" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysMetaFunctionFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-            meta = result.imageRecipes.myhost.cfg.specialArgs.purr.meta;
-          in
-          {
-            inherit (meta) images tier;
-            isDeployable = result ? nixosConfigurations;
-          };
-        expected = {
-          images = [ "iso" ];
-          tier = "from-function-x86_64";
-          isDeployable = false;
-        };
-      };
-      "hostsMeta deep-merges over meta.nix" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysMetaMergeFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              hostsMeta.myhost = {
-                labels = {
-                  env = "prod";
-                  extra = true;
-                };
+      "hostsMeta deep-merges over meta.nix" =
+        assertSubset
+          (metaOf (fx "meta-merge") "myhost" {
+            hostsMeta.myhost = {
+              labels = {
+                env = "prod";
+                extra = true;
               };
+              images = [ "qemu" ];
             };
-            meta = result.imageRecipes.myhost.cfg.specialArgs.purr.meta;
-          in
+          })
           {
-            inherit (meta) images;
-            labelsEnv = meta.labels.env;
-            labelsTeam = meta.labels.team;
-            labelsExtra = meta.labels.extra;
+            images = [ "qemu" ];
+            labels = {
+              env = "prod";
+              team = "core";
+              extra = true;
+            };
           };
-        expected = {
-          images = [ "iso" ];
-          labelsEnv = "prod";
-          labelsTeam = "core";
-          labelsExtra = true;
-        };
-      };
-      "hostsMeta leaf overrides meta.nix" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysMetaMergeFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              hostsMeta.myhost.images = [ "qemu" ];
-            };
-            meta = result.imageRecipes.myhost.cfg.specialArgs.purr.meta;
-          in
-          meta.images;
-        expected = [ "qemu" ];
-      };
-      "reserved meta keys are dropped and auto value kept" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysMetaReservedFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-            meta = result.imageRecipes.myhost.cfg.specialArgs.purr.meta;
-          in
+      "reserved keys from meta.nix and hostsMeta are dropped" =
+        assertEq
           {
-            inherit (meta)
-              arch
-              images
-              name
-              system
-              ;
+            fromFile = (metaOf (fx "meta-reserved") "myhost" { }).name;
+            fromConfig = (linuxHost { hostsMeta.myhost.name = "evil"; }).specialArgs.purr.meta.name;
+          }
+          {
+            fromFile = "myhost";
+            fromConfig = "myhost";
           };
-        expected = {
-          name = "myhost";
-          arch = "x86_64";
-          system = "x86_64-linux";
-          images = [ "iso" ];
-        };
-      };
-      "reserved keys in hostsMeta are dropped too" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              hostsMeta.myhost.name = "evil";
+      "hostsMeta images make a host image-only unless deployable is set" =
+        let
+          result =
+            meta:
+            buildSystems {
+              discoveredSystems.x86_64-linux.myhost = linux;
+              hostsMeta.myhost = meta;
             };
-            meta = result.nixosConfigurations.myhost.specialArgs.purr.meta;
-          in
-          meta.name;
-        expected = "myhost";
-      };
-      "non-list images in meta throws" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              hostsMeta.myhost.images = "iso";
-            };
-          in
-          (builtins.tryEval result.imageRecipes).success;
-        expected = false;
-      };
-      "meta.nix returning a non-attrset throws" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysMetaNotAttrsFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-            };
-          in
-          (builtins.tryEval result.imageRecipes).success;
-        expected = false;
-      };
-      "hostsMeta referencing unknown host throws" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              hostsMeta.ghost = { };
-            };
-          in
-          (builtins.tryEval result.nixosConfigurations).success;
-        expected = false;
-      };
-      "darwin images are ignored in imageRecipes" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."aarch64-darwin".mac1 = sysDarwinFixture;
-              discoveredHomes = { };
-              inputs = darwinInputs;
-              hostsMeta.mac1.images = [ "iso" ];
-            };
-          in
-          builtins.attrNames result.imageRecipes;
-        expected = [ ];
-      };
-      "deployable derived from images only when unset" = {
-        expr =
-          let
-            base =
-              extraConfig:
-              {
-                discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-                discoveredHomes = { };
-                inputs = nixosInputs;
-              }
-              // extraConfig;
-            withImages = buildSystemConfigs (base {
-              hostsMeta.myhost.images = [ "iso" ];
-            });
-            withImagesDeployable = buildSystemConfigs (base {
-              hostsMeta.myhost = {
+        in
+        assertEq
+          {
+            imageOnly = (result { images = [ "iso" ]; }) ? nixosConfigurations;
+            deployable =
+              (result {
                 images = [ "iso" ];
                 deployable = true;
-              };
-            });
-          in
+              })
+                ? nixosConfigurations;
+          }
           {
-            imageOnlyNotDeployable = withImages ? nixosConfigurations;
-            explicitDeployable = withImagesDeployable.nixosConfigurations ? myhost;
-            inImageRecipes = withImagesDeployable.imageRecipes ? myhost;
+            imageOnly = false;
+            deployable = true;
           };
-        expected = {
-          imageOnlyNotDeployable = false;
-          explicitDeployable = true;
-          inImageRecipes = true;
-        };
-      };
-      "purr.meta is injected into darwin specialArgs too" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."aarch64-darwin".mac1 = sysDarwinFixture;
-              discoveredHomes = { };
-              inputs = darwinInputs;
-              hostsMeta.mac1.customKey = "darwin-value";
-            };
-            meta = result.darwinConfigurations.mac1.specialArgs.purr.meta;
-          in
+      "custom keys reach darwin hosts" =
+        assertSubset (darwinHost { hostsMeta.mac1.customKey = "darwin-value"; }).specialArgs.purr.meta
           {
-            inherit (meta) customKey deployable name;
+            name = "mac1";
+            customKey = "darwin-value";
+            deployable = true;
           };
-        expected = {
-          name = "mac1";
-          customKey = "darwin-value";
-          deployable = true;
-        };
-      };
+      "non-list images throw" = assertThrows (metaOf linux "myhost" { hostsMeta.myhost.images = "iso"; });
+      "a meta.nix that is not an attrset throws" = assertThrows (
+        metaOf (fx "meta-not-attrs") "myhost" { }
+      );
+      "hostsMeta for an unknown host throws" =
+        assertThrows
+          (buildSystems {
+            discoveredSystems.x86_64-linux.myhost = linux;
+            hostsMeta.ghost = { };
+          }).nixosConfigurations;
     };
-  };
 
-  # ---- role resolution (inputsFor / effective inputs) ----
-  roleResolution = {
-    tests = {
-      "meta.roles.nixpkgs selects an alternate effective input for a linux host" = {
-        expr =
-          let
-            nixpkgsInput = marker: {
-              lib.nixosSystem =
-                {
-                  modules,
-                  system,
-                  specialArgs,
-                }:
-                {
-                  inherit modules specialArgs system;
-                  src = marker;
-                };
-            };
-            inputs = {
-              nixpkgs = nixpkgsInput "np-default";
-              nixpkgs-unstable = nixpkgsInput "np-unstable";
-            };
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inherit inputs;
-              hostsMeta.myhost.roles.nixpkgs = "nixpkgs-unstable";
-            };
-          in
-          result.nixosConfigurations.myhost.src;
-        expected = "np-unstable";
+  roles =
+    let
+      twoNixpkgs = mkMockInputs {
+        eval = true;
+        nixpkgs = nixpkgsBuilding "np-default";
+        nixpkgs-unstable = nixpkgsBuilding "np-unstable";
       };
-      "linux host defaults to the effective nixpkgs" = {
-        expr =
-          let
-            nixpkgsInput = marker: {
-              lib.nixosSystem =
-                {
-                  modules,
-                  system,
-                  specialArgs,
-                }:
-                {
-                  inherit modules specialArgs system;
-                  src = marker;
-                };
-            };
-            inputs = {
-              nixpkgs = nixpkgsInput "np-default";
-              nixpkgs-unstable = nixpkgsInput "np-unstable";
-            };
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inherit inputs;
-            };
-          in
-          result.nixosConfigurations.myhost.src;
-        expected = "np-default";
+      importing = mkMockInputs {
+        nixpkgs = nixpkgsImporting "np-default";
+        nixpkgs-unstable = nixpkgsImporting "np-unstable";
       };
-      "effectiveInputs drive the build while modules still see raw inputs" = {
-        expr =
-          let
-            nixpkgsInput = marker: {
-              lib.nixosSystem =
-                {
-                  modules,
-                  system,
-                  specialArgs,
-                }:
-                {
-                  inherit modules specialArgs system;
-                  src = marker;
+      tagged = tag: (mkMockHomeManager { eval = true; }) // { nixosModules.home-manager._file = tag; };
+      unstable.hostsMeta.myhost.roles.nixpkgs = "nixpkgs-unstable";
+    in
+    {
+      "nixpkgs defaults to the effective input, meta.roles.nixpkgs picks another" =
+        let
+          cfgs =
+            (buildSystems (
+              unstable
+              // {
+                inputs = twoNixpkgs;
+                discoveredSystems.x86_64-linux = {
+                  myhost = linux;
+                  other = linux;
                 };
-            };
-            rawInputs = {
-              nixpkgs = nixpkgsInput "raw-np";
+              }
+            )).nixosConfigurations;
+        in
+        assertEq
+          {
+            myhost = cfgs.myhost.nixpkgsMarker;
+            other = cfgs.other.nixpkgsMarker;
+          }
+          {
+            myhost = "np-unstable";
+            other = "np-default";
+          };
+      "effectiveInputs drive the build while modules see the raw inputs" =
+        let
+          cfg = linuxHost {
+            inputs = mkMockInputs {
+              eval = true;
+              nixpkgs = nixpkgsBuilding "raw-np";
               rawMarker = "raw-only";
             };
-            effInputs = {
-              nixpkgs = nixpkgsInput "eff-np";
+            effectiveInputs = mkMockInputs {
+              eval = true;
+              nixpkgs = nixpkgsBuilding "eff-np";
               effOnly = true;
             };
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = rawInputs;
-              effectiveInputs = effInputs;
-            };
-            spec = result.nixosConfigurations.myhost.specialArgs;
-          in
-          {
-            src = result.nixosConfigurations.myhost.src;
-            rawMarkerVisibleToModules = spec.inputs.rawMarker or null;
-            effOnlyHiddenFromModules = spec.inputs ? effOnly;
           };
-        expected = {
-          src = "eff-np";
-          rawMarkerVisibleToModules = "raw-only";
-          effOnlyHiddenFromModules = false;
-        };
-      };
-      "meta.roles.home-manager selects an alternate home-manager for the bridge" = {
-        expr =
-          let
-            inputs = {
-              inherit (nixosInputs) nixpkgs;
-              home-manager = {
-                nixosModules.home-manager = "hm-one";
-                darwinModules.home-manager = "hm-one-d";
+        in
+        assertEq
+          {
+            built = cfg.nixpkgsMarker;
+            rawVisible = cfg.specialArgs.inputs.rawMarker or null;
+            effectiveHidden = cfg.specialArgs.inputs ? effOnly;
+          }
+          {
+            built = "eff-np";
+            rawVisible = "raw-only";
+            effectiveHidden = false;
+          };
+      "meta.roles.home-manager selects another home-manager for the bridge" =
+        let
+          one = tagged "hm-one";
+          two = tagged "hm-two";
+          inherit
+            (withHome {
+              inputs = mkMockInputs {
+                eval = true;
+                home-manager = one;
+                home-manager-unstable = two;
               };
-              home-manager-unstable = {
-                nixosModules.home-manager = "hm-two";
-                darwinModules.home-manager = "hm-two-d";
-              };
-            };
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inherit inputs;
               hostsMeta.myhost.roles."home-manager" = "home-manager-unstable";
-            };
-            modules = result.nixosConfigurations.myhost.modules;
-          in
+            })
+            modules
+            ;
+        in
+        assertEq
           {
-            hasHmTwo = builtins.elem "hm-two" modules;
-            hasHmOne = builtins.elem "hm-one" modules;
+            two = builtins.elem two.nixosModules.home-manager modules;
+            one = builtins.elem one.nixosModules.home-manager modules;
+          }
+          {
+            two = true;
+            one = false;
           };
-        expected = {
-          hasHmTwo = true;
-          hasHmOne = false;
-        };
-      };
-      "meta.roles.nix-darwin selects an alternate nix-darwin input" = {
-        expr =
-          let
-            darwinSystem = marker: {
-              lib.darwinSystem =
-                {
-                  modules,
-                  system,
-                  specialArgs,
-                }:
-                {
-                  inherit modules specialArgs system;
-                  src = marker;
-                };
-            };
-            inputs = {
-              nixpkgs = {
-                lib = { };
-              };
+      "meta.roles.nix-darwin selects another nix-darwin" =
+        let
+          darwinSystem = marker: { lib.darwinSystem = args: args // { inherit marker; }; };
+        in
+        assertEq
+          (darwinHost {
+            inputs = mkMockInputs {
               nix-darwin = darwinSystem "nd-one";
               nix-darwin-unstable = darwinSystem "nd-two";
             };
-            result = buildSystemConfigs {
-              discoveredSystems."aarch64-darwin".mac1 = sysDarwinFixture;
-              discoveredHomes = { };
-              inherit inputs;
-              hostsMeta.mac1.roles.nix-darwin = "nix-darwin-unstable";
-            };
-          in
-          result.darwinConfigurations.mac1.src;
-        expected = "nd-two";
-      };
-      "meta.roles.nixpkgs referencing an input missing from effective inputs throws" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              hostsMeta.myhost.roles.nixpkgs = "nixpkgs-stable";
-            };
-          in
-          (builtins.tryEval result.nixosConfigurations.myhost).success;
-        expected = false;
-      };
-      "non-string meta.roles.nixpkgs throws" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              hostsMeta.myhost.roles.nixpkgs = [ "nixpkgs" ];
-            };
-          in
-          (builtins.tryEval result.nixosConfigurations.myhost).success;
-        expected = false;
-      };
-      "standalone home inherits its linked system's nixpkgs role" = {
-        expr =
-          let
-            homeCapturingInput = {
-              lib.homeManagerConfiguration = args: {
-                inherit (args) modules extraSpecialArgs pkgs;
-              };
-            };
-            inputs = {
-              nixpkgs = ./fixtures/mock-nixpkgs;
-              home-manager = homeCapturingInput;
-            };
-            effectiveInputs = {
-              nixpkgs = ./fixtures/mock-nixpkgs;
-              nixpkgs-unstable = ./fixtures/mock-nixpkgs-unstable;
-              home-manager = homeCapturingInput;
-            };
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              inherit inputs effectiveInputs;
-              hostsMeta.myhost.roles.nixpkgs = "nixpkgs-unstable";
-            };
-          in
-          {
-            marker = result."alice@myhost".pkgs.marker;
-            system = result."alice@myhost".pkgs.system;
-          };
-        expected = {
-          marker = "np-unstable";
-          system = "x86_64-linux";
-        };
-      };
-      "home without a linked system uses the default effective nixpkgs" = {
-        expr =
-          let
-            homeCapturingInput = {
-              lib.homeManagerConfiguration = args: {
-                inherit (args) modules extraSpecialArgs pkgs;
-              };
-            };
-            inputs = {
-              nixpkgs = ./fixtures/mock-nixpkgs;
-              home-manager = homeCapturingInput;
-            };
-            effectiveInputs = {
-              nixpkgs = ./fixtures/mock-nixpkgs;
-              nixpkgs-unstable = ./fixtures/mock-nixpkgs-unstable;
-              home-manager = homeCapturingInput;
-            };
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@somewhere" = homeFixture;
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              inherit inputs effectiveInputs;
-            };
-          in
-          {
-            marker = result."alice@somewhere".pkgs.marker;
-            system = result."alice@somewhere".pkgs.system;
-          };
-        expected = {
-          marker = "np-default";
-          system = "x86_64-linux";
-        };
-      };
-      "system lib follows the host's effective nixpkgs" = {
-        expr =
-          let
-            nixpkgsInput = marker: {
-              lib = lib // {
-                libMarker = marker;
-                nixosSystem =
-                  {
-                    modules,
-                    system,
-                    specialArgs,
-                  }:
-                  {
-                    inherit modules specialArgs system;
-                  };
-              };
-            };
-            inputs = {
-              nixpkgs = nixpkgsInput "default-lib";
-              nixpkgs-unstable = nixpkgsInput "unstable-lib";
-            };
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux" = {
-                myhost = sysLinuxFixture;
-                other = sysLinuxFixture;
-              };
-              discoveredHomes = { };
-              inherit inputs;
-              hostsMeta.myhost.roles.nixpkgs = "nixpkgs-unstable";
-            };
-          in
-          {
-            myhostLib = result.nixosConfigurations.myhost.specialArgs.lib.libMarker;
-            otherLib = result.nixosConfigurations.other.specialArgs.lib.libMarker;
-          };
-        expected = {
-          myhostLib = "unstable-lib";
-          otherLib = "default-lib";
-        };
-      };
-      "home purr.lib follows the linked system's nixpkgs; hm eval lib stays global" = {
-        expr =
-          let
-            homeCapturingInput = {
-              lib.homeManagerConfiguration = args: {
-                inherit (args) extraSpecialArgs modules;
-              };
-            };
-            mkLib = marker: {
-              lib = lib.extend (
-                _self: _super: {
-                  libMarker = marker;
-                }
-              );
-            };
-            globalLib = lib.extend (
-              _self: _super: {
-                evalLibMarker = "global-eval";
+            hostsMeta.mac1.roles.nix-darwin = "nix-darwin-unstable";
+          }).marker
+          "nd-two";
+      "a role naming a missing input throws" =
+        assertThrows
+          (linuxHost {
+            hostsMeta.myhost.roles.nixpkgs = "nixpkgs-stable";
+          }).system;
+      "a non-string role throws" =
+        assertThrows
+          (linuxHost {
+            hostsMeta.myhost.roles.nixpkgs = [ "nixpkgs" ];
+          }).system;
+      "the host's lib follows its nixpkgs" =
+        let
+          cfgs =
+            (buildSystems (
+              unstable
+              // {
+                inputs = mkMockInputs {
+                  eval = true;
+                  nixpkgs = nixpkgsWithLib "default-lib" (mkMockNixpkgs {
+                    eval = true;
+                  });
+                  nixpkgs-unstable = nixpkgsWithLib "unstable-lib" (mkMockNixpkgs {
+                    eval = true;
+                  });
+                };
+                discoveredSystems.x86_64-linux = {
+                  myhost = linux;
+                  other = linux;
+                };
               }
-            );
-            inputs = {
-              nixpkgs = mkLib "default-lib";
-              nixpkgs-unstable = mkLib "unstable-lib";
-              home-manager = homeCapturingInput;
-            };
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              inherit inputs;
-              lib = globalLib;
-              hostsMeta.myhost.roles.nixpkgs = "nixpkgs-unstable";
-            };
-            args = result."alice@myhost".extraSpecialArgs;
-          in
+            )).nixosConfigurations;
+        in
+        assertEq
           {
-            hmEvalLibMarker = args.lib.evalLibMarker or "missing";
-            purrLibMarker = args.purr.lib.libMarker or "missing";
+            myhost = cfgs.myhost.specialArgs.lib.libMarker;
+            other = cfgs.other.specialArgs.lib.libMarker;
+          }
+          {
+            myhost = "unstable-lib";
+            other = "default-lib";
           };
-        expected = {
-          hmEvalLibMarker = "global-eval";
-          purrLibMarker = "unstable-lib";
-        };
-      };
+      "a standalone home takes its linked system's nixpkgs role" =
+        assertSubset
+          (alice (
+            unstable
+            // {
+              inputs = importing;
+              discoveredSystems.x86_64-linux.myhost = linux;
+            }
+          )).pkgs
+          {
+            marker = "np-unstable";
+            system = "x86_64-linux";
+          };
+      "a home without a linked system uses the default nixpkgs" =
+        assertEq
+          (buildHomes {
+            inputs = importing;
+            discoveredHomes.x86_64-linux."alice@somewhere" = homeModule;
+            discoveredSystems.x86_64-linux.myhost = linux;
+          })."alice@somewhere".pkgs.marker
+          "np-default";
+      "a home's pkgs come from effectiveInputs" =
+        assertEq
+          (alice {
+            inherit inputs;
+            effectiveInputs = importing;
+          }).pkgs.marker
+          "np-default";
+      "home purr.lib follows the linked system, the eval lib stays global" =
+        let
+          args =
+            (alice (
+              unstable
+              // {
+                inputs = mkMockInputs {
+                  nixpkgs = nixpkgsWithLib "default-lib" (mkMockNixpkgs { });
+                  nixpkgs-unstable = nixpkgsWithLib "unstable-lib" (mkMockNixpkgs { });
+                };
+                lib = lib.extend (_: _: { evalLibMarker = "global-eval"; });
+                discoveredSystems.x86_64-linux.myhost = linux;
+              }
+            )).extraSpecialArgs;
+        in
+        assertEq
+          {
+            evalLib = args.lib.evalLibMarker or "missing";
+            purrLib = args.purr.lib.libMarker or "missing";
+          }
+          {
+            evalLib = "global-eval";
+            purrLib = "unstable-lib";
+          };
     };
-  };
 
-  # ---- extraArgs ----
   extraArgs = {
-    tests = {
-      "buildSystemConfigs passes extraArgs into specialArgs" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              extraArgs.myCustom = "system-extra";
-            };
-          in
-          result.nixosConfigurations.myhost.specialArgs.myCustom;
-        expected = "system-extra";
-      };
-      "buildSystemConfigs extraArgs does not override purr keys" = {
-        expr =
-          let
-            result = buildSystemConfigs {
-              discoveredSystems."x86_64-linux".myhost = sysLinuxFixture;
-              discoveredHomes = { };
-              inputs = nixosInputs;
-              namespace = "my-ns";
-              extraArgs.namespace = "bad-ns";
-            };
-            spec = result.nixosConfigurations.myhost.specialArgs;
-          in
-          {
-            inherit (spec) namespace;
-            inherit (spec) host;
-            purrName = spec.purr.meta.name;
+    "systems get extraArgs but cannot lose purr keys" =
+      assertSubset
+        (linuxHost {
+          namespace = "my-ns";
+          extraArgs = {
+            myCustom = "system-extra";
+            namespace = "bad-ns";
+            host = "bad-host";
           };
-        expected = {
+        }).specialArgs
+        {
+          myCustom = "system-extra";
           namespace = "my-ns";
           host = "myhost";
-          purrName = "myhost";
+          purr.meta.name = "myhost";
         };
-      };
-      "buildHomeConfigs passes extraArgs into extraSpecialArgs" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs.home-manager = homeManagerInput;
-              extraArgs.myHomeExtra = "home-extra";
-            };
-          in
-          result."alice@myhost".extraSpecialArgs.myHomeExtra;
-        expected = "home-extra";
-      };
-      "buildHomeConfigs extraArgs does not override purr keys" = {
-        expr =
-          let
-            result = buildHomeConfigs {
-              discoveredHomes."x86_64-linux"."alice@myhost" = homeFixture;
-              inputs.home-manager = homeManagerInput;
-              namespace = "my-ns";
-              extraArgs.namespace = "bad-ns";
-            };
-            args = result."alice@myhost".extraSpecialArgs;
-          in
-          {
-            inherit (args) namespace;
-            user = args.purr.meta.user;
-            host = args.purr.meta.host;
+    "homes get extraArgs but cannot lose purr keys" =
+      assertSubset
+        (alice {
+          namespace = "my-ns";
+          extraArgs = {
+            myHomeExtra = "home-extra";
+            namespace = "bad-ns";
+            user = "bad-user";
           };
-        expected = {
+        }).extraSpecialArgs
+        {
+          myHomeExtra = "home-extra";
           namespace = "my-ns";
           user = "alice";
           host = "myhost";
+          purr.meta.user = "alice";
         };
-      };
-    };
+    "bridged homes get extraArgs" =
+      assertEq
+        (withHome { extraArgs.custom = "bridge-extra"; }).config.home-manager.extraSpecialArgs.custom
+        "bridge-extra";
+  };
+
+  buildHomeConfigs = {
+    "no home-manager input yields nothing" = assertEq (buildHomes {
+      inputs = mkMockInputs { home-manager = null; };
+    }) { };
+    "no homes yields nothing" = assertEq (buildHomes { discoveredHomes = { }; }) { };
+    "the linked system's home-manager role works without a default input" =
+      let
+        hmAlt = mkMockHomeManager { eval = true; } // {
+          nixosModules.home-manager._file = "hm-alt";
+        };
+        args = {
+          inputs = mkMockInputs {
+            eval = true;
+            home-manager = null;
+            hm-alt = hmAlt;
+          };
+          discoveredSystems.x86_64-linux.myhost = linux;
+          hostsMeta.myhost.roles.home-manager = "hm-alt";
+        };
+        homes = buildHomes (
+          args
+          // {
+            discoveredHomes.x86_64-linux = {
+              "alice@myhost" = homeModule;
+              "alice@somewhere" = homeModule;
+            };
+          }
+        );
+        host = withHome args;
+      in
+      assertEq
+        {
+          homes = builtins.attrNames homes;
+          type = homes."alice@myhost"._type;
+          bridged = builtins.attrNames host.config.home-manager.users;
+          hmModule = builtins.elem hmAlt.nixosModules.home-manager host.modules;
+        }
+        {
+          homes = [ "alice@myhost" ];
+          type = "homeConfiguration";
+          bridged = [ "alice" ];
+          hmModule = true;
+        };
+    "an invalid home-manager role throws" =
+      assertThrows
+        (alice {
+          discoveredSystems.x86_64-linux.myhost = linux;
+          hostsMeta.myhost.roles.home-manager = "hm-missing";
+        })._type;
+    "homes are keyed by user@host across architectures" =
+      assertAttrNames
+        (buildHomes {
+          discoveredHomes = {
+            x86_64-linux = {
+              "alice@myhost" = homeModule;
+              "bob@other" = homeModule;
+            };
+            aarch64-darwin."alice@macbook" = homeModule;
+          };
+        })
+        [
+          "alice@macbook"
+          "alice@myhost"
+          "bob@other"
+        ];
+    "homeManager works as an alias input" =
+      assertEq
+        (alice {
+          inputs = mkMockInputs {
+            eval = true;
+            home-manager = null;
+            homeManager = mkMockHomeManager { eval = true; };
+          };
+        }).extraSpecialArgs.purr.meta.user
+        "alice";
+    "purr.meta describes the home" =
+      let
+        homes = buildHomes {
+          discoveredHomes = {
+            x86_64-linux."alice@myhost" = homeModule;
+            aarch64-darwin."alice@macbook" = homeModule;
+          };
+        };
+        purrOf = name: removeAttrs homes.${name}.extraSpecialArgs.purr [ "lib" ];
+      in
+      assertEq
+        {
+          linux = purrOf "alice@myhost";
+          darwinMeta = (purrOf "alice@macbook").meta;
+        }
+        {
+          linux = {
+            meta = {
+              user = "alice";
+              host = "myhost";
+              arch = "x86_64";
+              archFormat = "x86_64-linux";
+              format = "linux";
+              system = "x86_64-linux";
+              isDarwin = false;
+              isLinux = true;
+            };
+            systemMeta = null;
+            systemMetas = { };
+          };
+          darwinMeta = {
+            user = "alice";
+            host = "macbook";
+            arch = "aarch64";
+            archFormat = "aarch64-darwin";
+            format = "darwin";
+            system = "aarch64-darwin";
+            isDarwin = true;
+            isLinux = false;
+          };
+        };
+    "extraSpecialArgs carry namespace, system, inputs, user, host and lib" =
+      let
+        args = (alice { namespace = "my-ns"; }).extraSpecialArgs;
+      in
+      assertEq
+        {
+          inherit (args)
+            namespace
+            system
+            user
+            host
+            ;
+          inputs = builtins.attrNames args.inputs;
+          hasLib = args.lib ? attrNames;
+          hasPurrLib = args ? purrLib;
+        }
+        {
+          namespace = "my-ns";
+          system = "x86_64-linux";
+          user = "alice";
+          host = "myhost";
+          inputs = [
+            "home-manager"
+            "nix-darwin"
+            "nixpkgs"
+          ];
+          hasLib = true;
+          hasPurrLib = false;
+        };
+    "hm is added to the eval lib and purr.lib, the namespace lib to purr.lib" =
+      let
+        homeManager = mkMockHomeManager { eval = true; };
+        args =
+          (alice {
+            inputs = mkMockInputs {
+              eval = true;
+              home-manager = homeManager // {
+                lib = homeManager.lib // {
+                  hm.marker = "hm";
+                };
+              };
+            };
+            namespace = "ns";
+            importedPurrLib.greet = "hi";
+          }).extraSpecialArgs;
+      in
+      assertEq
+        {
+          hm = args.lib.hm.marker;
+          purrHm = args.purr.lib.hm.marker;
+          greet = args.purr.lib.ns.greet;
+        }
+        {
+          hm = "hm";
+          purrHm = "hm";
+          greet = "hi";
+        };
+    "pkgs are imported for the home's system with config and overlays" =
+      assertSubset
+        (buildHomes {
+          discoveredHomes.aarch64-darwin."alice@macbook" = homeModule;
+          nixpkgsConfig.allowUnfree = true;
+          sharedOverlays = [ (_: _: { extra = "overlaid"; }) ];
+        })."alice@macbook".pkgs
+        {
+          system = "aarch64-darwin";
+          config.allowUnfree = true;
+          extra = "overlaid";
+        };
+    "autoInject sets username and homeDirectory, overridable" =
+      let
+        fields = cfg: { inherit (cfg.config.home) username homeDirectory; };
+        mac = (buildHomes { discoveredHomes.aarch64-darwin."alice@macbook" = homeModule; })."alice@macbook";
+      in
+      assertEq
+        {
+          linux = fields (alice { });
+          darwin = fields mac;
+          overridden = (alice { extraModules.home = [ { home.username = "other"; } ]; }).config.home.username;
+          off = fields (alice {
+            autoInject = false;
+          });
+        }
+        {
+          linux = {
+            username = "alice";
+            homeDirectory = "/home/alice";
+          };
+          darwin = {
+            username = "alice";
+            homeDirectory = "/Users/alice";
+          };
+          overridden = "other";
+          off = {
+            username = null;
+            homeDirectory = null;
+          };
+        };
+    "the home module comes last, after the extra modules" =
+      let
+        cfg = alice { extraModules.home = [ { home.packages = [ "extra" ]; } ]; };
+      in
+      assertEq
+        {
+          inherit (cfg.config.home) packages;
+          modules = builtins.length cfg.modules;
+          last = lib.last cfg.modules;
+          off = (alice { autoInject = false; }).modules;
+        }
+        {
+          packages = [ "extra" ];
+          modules = 3;
+          last = homeModule;
+          off = [ homeModule ];
+        };
+    "systemMeta links to the matching system" =
+      assertSubset
+        (alice {
+          discoveredSystems.x86_64-linux.myhost = linux;
+          hostsMeta.myhost.tier = "gold";
+        }).extraSpecialArgs.purr.systemMeta
+        {
+          name = "myhost";
+          system = "x86_64-linux";
+          tier = "gold";
+          homes = [
+            {
+              user = "alice";
+              host = "myhost";
+            }
+          ];
+        };
+    "systemMeta is null without a matching system, systemMetas has every host" =
+      let
+        purr' =
+          (buildHomes {
+            discoveredHomes.x86_64-linux."alice@somewhere" = homeModule;
+            discoveredSystems.x86_64-linux = {
+              myhost = linux;
+              other = linux;
+            };
+          })."alice@somewhere".extraSpecialArgs.purr;
+      in
+      assertEq
+        {
+          inherit (purr') systemMeta;
+          registry = builtins.attrNames purr'.systemMetas;
+        }
+        {
+          systemMeta = null;
+          registry = [
+            "myhost"
+            "other"
+          ];
+        };
   };
 }

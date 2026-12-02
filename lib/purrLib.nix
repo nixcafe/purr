@@ -1,13 +1,42 @@
+# Construction of the project's `lib/` tree and its merge into nixpkgs `lib`.
 {
   lib,
   modules,
   namespacedModules,
-  attrs,
 }:
 let
-  inherit (lib) concatMap foldl' fix;
-  inherit (attrs) optionalAttrs;
+  inherit (lib)
+    concatMap
+    fix
+    foldl'
+    optionalAttrs
+    ;
 
+  /**
+    Import `<src>/<libDir>` into a lib attrset.
+
+    Every `default.nix` below `libDir` is imported; function modules are called
+    with `{ inputs, namespace, lib }`, where `lib` is nixpkgs lib extended with
+    the lib being built (under `namespace` when set), so lib files can refer to
+    each other lazily. Plain attrset modules are used as-is.
+
+    Layout is nested by directory unless `flattenLib` is set, in which case all
+    leaf modules are merged into a single flat attrset (later paths win).
+
+    # Type
+
+    ```
+    buildImportedPurrLib :: {
+      src :: Path,
+      libDir :: String | null,
+      namespace :: String | null,
+      inputs :: AttrSet,
+      flattenLib :: Bool,
+    } -> AttrSet | null
+    ```
+
+    Returns `null` when `libDir` is `null`.
+  */
   buildImportedPurrLib =
     {
       src,
@@ -16,67 +45,83 @@ let
       inputs,
       flattenLib,
     }:
-    if libDir != null then
+    if libDir == null then
+      null
+    else
       fix (
         self:
         let
-          mergedLib = lib;
-
-          # Import a lib module and only call it with arguments when it is a
-          # function. Plain attrset modules (e.g. static data) are returned
-          # as-is: snowfall behaves the same way.
+          # Plain attrset modules (static data) are used as-is.
           call =
             path:
             let
               module = import path;
             in
-            if builtins.isFunction module then
+            if lib.isFunction module then
               module {
                 inherit inputs namespace;
-                lib = mergedLib // optionalAttrs (namespace != null) { ${namespace} = self; };
+                lib = lib // optionalAttrs (namespace != null) { ${namespace} = self; };
               }
             else
               module;
 
-          rootModule =
-            if builtins.pathExists (src + "/${libDir}/default.nix") then
-              call (src + "/${libDir}/default.nix")
-            else
-              { };
+          rootFile = src + "/${libDir}/default.nix";
+          rootModule = if builtins.pathExists rootFile then call rootFile else { };
 
           subModules = modules.findModulesLib src libDir;
-          importedSubModules = namespacedModules.deepMapAttrs call subModules;
 
-          nested = rootModule // importedSubModules;
+          nested = rootModule // namespacedModules.deepMapAttrs call subModules;
 
-          flatMerge =
+          flat =
             let
-              collectLeafPaths =
-                v: if builtins.isAttrs v then concatMap collectLeafPaths (builtins.attrValues v) else [ v ];
-              importedLeaves = builtins.map call (collectLeafPaths subModules);
+              leafPaths = v: if builtins.isAttrs v then concatMap leafPaths (builtins.attrValues v) else [ v ];
             in
-            foldl' (a: b: a // b) rootModule importedLeaves;
+            foldl' (a: b: a // b) rootModule (map call (leafPaths subModules));
         in
-        if flattenLib then flatMerge else nested
-      )
-    else
-      null;
+        if flattenLib then flat else nested
+      );
 
+  /**
+    Merge an imported purr lib into `baseLib`: under `namespace` when set,
+    directly otherwise. Returns `baseLib` untouched when `importedPurrLib` is
+    `null`. Uses `baseLib.extend` when available so the result stays a proper
+    extensible nixpkgs lib, and falls back to `//` for a raw attrset.
+
+    # Type
+
+    ```
+    mergePurrLib :: AttrSet -> AttrSet | null -> String | null -> AttrSet
+    ```
+  */
   mergePurrLib =
-    lib: importedPurrLib: namespace:
-    if importedPurrLib != null then
-      lib.extend (
-        _self: _super: if namespace != null then { ${namespace} = importedPurrLib; } else importedPurrLib
-      )
+    baseLib: importedPurrLib: namespace:
+    let
+      extension = if namespace != null then { ${namespace} = importedPurrLib; } else importedPurrLib;
+    in
+    if importedPurrLib == null then
+      baseLib
+    else if baseLib ? extend then
+      baseLib.extend (_: _: extension)
     else
-      lib;
+      baseLib // extension;
 
-  # Resolve the merged lib handed to modules. The base is the effective
-  # `nixpkgs.lib` when available (keeping everything on one nixpkgs, which
-  # pairs naturally with home-manager), otherwise it falls back to the
-  # caller-provided lib. Namespace/libDir are then merged on top. Only the
-  # base is affected by `inputsFor` replacement: modules still receive the
-  # raw flake inputs as the `inputs` argument.
+  /**
+    The merged lib handed to modules: the effective `nixpkgs.lib` when
+    available (otherwise the caller-provided `lib`) with the imported lib
+    merged on top. `inputsFor` only affects the base; modules still receive
+    the raw flake inputs as `inputs`.
+
+    # Type
+
+    ```
+    buildMergedLib :: {
+      effectiveInputs :: AttrSet,
+      lib :: AttrSet,
+      importedPurrLib :: AttrSet | null,
+      namespace :: String | null,
+    } -> AttrSet
+    ```
+  */
   buildMergedLib =
     {
       effectiveInputs,
@@ -84,10 +129,9 @@ let
       importedPurrLib,
       namespace,
     }:
-    let
-      base = if effectiveInputs ? nixpkgs then effectiveInputs.nixpkgs.lib else lib;
-    in
-    mergePurrLib base importedPurrLib namespace;
+    mergePurrLib (
+      if effectiveInputs ? nixpkgs then effectiveInputs.nixpkgs.lib else lib
+    ) importedPurrLib namespace;
 in
 {
   inherit buildImportedPurrLib buildMergedLib mergePurrLib;

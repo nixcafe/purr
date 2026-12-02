@@ -1,50 +1,69 @@
+# NixOS, nix-darwin, and Home Manager configuration builders.
 {
   lib,
-  mergePurrLib ? (
-    lib': importedPurrLib: namespace:
-    if importedPurrLib != null then
-      lib'.extend (
-        _self: _super: if namespace != null then { ${namespace} = importedPurrLib; } else importedPurrLib
-      )
-    else
-      lib'
-  ),
-  ...
+  meta,
+  resolveInput,
+  purrArgs,
+  mergePurrLib,
 }:
 let
+  baseLib = lib;
+
   inherit (lib)
     concatMap
-    elem
-    filterAttrs
-    foldl'
     groupBy
+    hasSuffix
     listToAttrs
     mapAttrs
     mkDefault
+    mkOption
+    optional
+    optionalAttrs
+    types
     ;
 
-  baseLib = lib;
+  inherit (meta)
+    buildSystemRegistry
+    parseArchFormat
+    parseUserHost
+    ;
 
-  inherit (import ./args.nix) purrArgs;
+  inherit (resolveInput)
+    defaultHomeManager
+    defaultNixDarwin
+    resolveRole
+    ;
 
-  inherit (import ./resolveInput.nix) defaultHomeManager defaultNixDarwin resolveRole;
-
-  # The internal inputs purr actually builds with. Defaults to the raw flake
-  # inputs when no `inputsFor` transform is in play (mkFlake always passes the
-  # computed effective inputs; direct builder callers can omit it).
+  # Direct builder callers may omit `effectiveInputs`.
   withEffective =
     inputs: effectiveInputs: if effectiveInputs == null then inputs else effectiveInputs;
 
-  # Meta key under which per-host input role overrides live. Nested under its
-  # own key so the role names (nixpkgs, home-manager, nix-darwin) never collide
-  # with a host's free-form custom meta keys.
-  rolesKey = "roles";
-
-  # Effective-input key for a host role: `meta.<rolesKey>.<role>` when set,
-  # else the conventional default.
+  # Effective-input key for a host role: `meta.roles.<role>` unless absent or
+  # `null`, else the conventional default. Roles live under their own key so
+  # they never collide with free-form meta keys.
   roleKey =
-    meta: role: default:
-    meta.${rolesKey}.${role} or default;
+    hostMeta: role: default:
+    let
+      key = if hostMeta == null then null else hostMeta.roles.${role} or null;
+    in
+    if key == null then default else key;
+
+  resolveOptionalRole =
+    {
+      effectiveInputs,
+      key,
+      context,
+    }:
+    if key == null then
+      null
+    else
+      resolveRole {
+        inherit
+          context
+          effectiveInputs
+          key
+          ;
+      };
 
   # The merged lib handed to a host's modules. Its base is that host's
   # effective nixpkgs lib (real nixpkgs libs expose `attrNames`) re-merged with
@@ -68,284 +87,182 @@ let
     else
       lib;
 
-  parseArchFormat =
-    archFormat:
-    let
-      parts = builtins.match "([^-]+)-(.*)" archFormat;
-    in
-    if parts == null then
-      {
-        arch = null;
-        format = null;
-      }
-    else
-      {
-        arch = builtins.head parts;
-        format = builtins.elemAt parts 1;
-      };
-
-  parseUserHost =
-    userHost:
-    let
-      parts = builtins.match "([^@]+)@(.*)" userHost;
-    in
-    if parts == null then
-      {
-        user = null;
-        host = null;
-      }
-    else
-      {
-        user = builtins.head parts;
-        host = builtins.elemAt parts 1;
-      };
-
-  formatOutputKey =
-    format:
-    if format == "linux" then
-      "nixosConfigurations"
-    else if format == "darwin" then
-      "darwinConfigurations"
-    else
-      throw "unsupported format '${format}': purr only supports 'linux' and 'darwin'. Put your system configs under systems/<arch>-linux/ or systems/<arch>-darwin/.";
-
-  findMatchingHomes =
-    discoveredHomes: hostName:
-    concatMap (
-      dArch:
-      let
-        homes = discoveredHomes.${dArch} or { };
-        matches = builtins.filter (d: (parseUserHost d).host == hostName) (builtins.attrNames homes);
-      in
-      builtins.map (d: {
-        inherit (parseUserHost d) user;
-        path = homes.${d};
-      }) matches
-    ) (builtins.attrNames discoveredHomes);
-
-  # Auto-generated meta keys that users cannot override. If a user meta source
-  # (meta.nix or hosts.<name>.meta) sets one of these, a warning is emitted and
-  # the auto-generated value is kept.
-  reservedMetaKeys = [
-    "name"
-    "host"
-    "arch"
-    "archFormat"
-    "format"
-    "isDarwin"
-    "isLinux"
-    "system"
-    "homes"
-  ];
-
-  # Resolve a host's effective meta by merging, in increasing priority:
-  # auto-generated meta -> `meta.nix` next to the host's `default.nix` -> the
-  # `hosts.<name>.meta` config (deep merge). `meta.nix` may be a plain attrset
-  # or a function; functions are called with the auto meta plus `host`,
-  # `inputs`, `lib`, `namespace`, `extraArgs`: all lazily bound, so users can
-  # write cheap conditional metadata without paying for nixpkgs/system eval.
-  # Reserved keys in user meta are warned about and dropped, guaranteeing the
-  # auto-generated structure can never be overridden.
-  buildMeta =
-    {
-      name,
-      sysModule,
-      autoMeta,
-      inputs,
-      lib,
-      namespace,
-      extraArgs,
-      hostsMeta,
-    }:
-    let
-      metaFile = builtins.dirOf sysModule + "/meta.nix";
-      rawFile = if builtins.pathExists metaFile then import metaFile else { };
-      computedFileMeta =
-        if lib.isFunction rawFile then
-          rawFile (
-            autoMeta
-            // {
-              host = name;
-              inherit
-                extraArgs
-                inputs
-                lib
-                namespace
-                ;
-            }
-          )
-        else
-          rawFile;
-      fileMeta =
-        if builtins.isAttrs computedFileMeta then
-          computedFileMeta
-        else
-          throw "purr: host '${name}': meta.nix must evaluate to an attrset, got '${builtins.typeOf computedFileMeta}'";
-      rawUser = lib.recursiveUpdate fileMeta (hostsMeta.${name} or { });
-      reservedHits = builtins.filter (k: builtins.elem k reservedMetaKeys) (builtins.attrNames rawUser);
-      userMeta = lib.foldl' (
-        acc: k:
-        lib.warn
-          "purr: host '${name}': meta key '${k}' is auto-generated and cannot be overridden; ignoring your value"
-          (lib.removeAttrs acc [ k ])
-      ) rawUser reservedHits;
-      images =
-        if userMeta ? images then
-          if builtins.isList userMeta.images then
-            userMeta.images
-          else
-            throw "purr: host '${name}': meta 'images' must be a list of strings, got '${builtins.typeOf userMeta.images}'"
-        else
-          [ ];
-      deployable = userMeta.deployable or (images == [ ] || autoMeta.isDarwin);
-    in
-    {
-      meta =
-        autoMeta
-        // userMeta
-        // {
-          inherit deployable images;
-        };
-      inherit deployable images;
-    };
-
-  # Build the per-host metadata registry. Pure metadata only: it never
-  # touches system config `value`s, so it is cycle-free and safe to build
-  # independently from the configs themselves (and reusable by home configs).
-  #
-  # Returns:
-  #   - `hostMeta`: list of per-host records containing the system string,
-  #     output key, arch/format info, `deployable`/`images` and the merged
-  #     `meta`.
-  #   - `registry`: `name -> meta` for every discovered host, used as
-  #     `purr.systemMetas`.
-  buildSystemRegistry =
-    {
-      discoveredSystems,
-      discoveredHomes,
-      inputs,
-      effectiveInputs ? null,
-      namespace ? null,
-      extraArgs ? { },
-      hostsMeta ? { },
-      lib ? baseLib,
-    }:
-    let
-      einputs = withEffective inputs effectiveInputs;
-      hm = einputs.home-manager or einputs.homeManager or null;
-      hasHomeManager = hm != null;
-
-      knownHosts = concatMap (archFormat: builtins.attrNames (discoveredSystems.${archFormat} or { })) (
-        builtins.attrNames discoveredSystems
-      );
-
-      # Fail loudly if hosts.<name>.meta refers to a host that does not exist.
-      checkHostsMeta = builtins.foldl' (
-        acc: name:
-        if elem name knownHosts then
-          acc
-        else
-          throw "purr: hosts.<${name}>.meta refers to no discovered system; expected a systems/<arch>-<format>/${name}/default.nix"
-      ) true (builtins.attrNames hostsMeta);
-
-      hostMeta = builtins.seq checkHostsMeta (
-        concatMap (
-          archFormat:
-          let
-            parsed = parseArchFormat archFormat;
-            inherit (parsed) arch format;
-            system =
-              if format == "darwin" then
-                "${arch}-darwin"
-              else if format == "linux" then
-                "${arch}-linux"
-              else
-                throw "unsupported format '${format}' in systems directory: purr only supports 'linux' and 'darwin'. Put your system configs under systems/<arch>-linux/ or systems/<arch>-darwin/.";
-            systems = discoveredSystems.${archFormat};
-            isDarwin = lib.hasSuffix "darwin" archFormat;
-            outputKey = formatOutputKey format;
-          in
-          builtins.map (
-            systemName:
-            let
-              sysModule = discoveredSystems.${archFormat}.${systemName};
-              matchingHomes = if hasHomeManager then findMatchingHomes discoveredHomes systemName else [ ];
-
-              autoMeta = {
-                name = systemName;
-                host = systemName;
-                inherit
-                  arch
-                  archFormat
-                  format
-                  isDarwin
-                  system
-                  ;
-                isLinux = !isDarwin;
-                homes = builtins.map (h: {
-                  inherit (h) user;
-                  host = systemName;
-                }) matchingHomes;
-              };
-
-              metaInfo = buildMeta {
-                name = systemName;
-                inherit
-                  autoMeta
-                  extraArgs
-                  hostsMeta
-                  inputs
-                  lib
-                  namespace
-                  ;
-                sysModule = sysModule;
-              };
-
-              inherit (metaInfo) deployable images meta;
-            in
-            {
-              inherit
-                arch
-                archFormat
-                deployable
-                format
-                images
-                isDarwin
-                matchingHomes
-                meta
-                outputKey
-                system
-                systemName
-                ;
-            }
-          ) (builtins.attrNames systems)
-        ) (builtins.attrNames discoveredSystems)
-      );
-
-      registry = listToAttrs (
-        builtins.map (e: {
-          name = e.systemName;
-          value = e.meta;
-        }) hostMeta
-      );
-    in
-    {
-      inherit hostMeta registry;
-    };
-
-  # The lib handed to home-manager modules. Starts from the merged lib and
-  # re-adds home-manager's own `hm` extension, since home-manager evaluates
-  # with its own extended lib as `lib`. Built via `extend` (not `//`) so the
-  # merged namespace lib and `hm` survive further `extend`s: home-manager's
-  # manual/docs path extends the module lib again, and a plain `//` merged lib
-  # would silently drop both, breaking `lib.hm` inside the docs evaluation.
+  # The merged lib with home-manager's `hm` extension re-added. Uses `extend`
+  # rather than `//` so the namespace lib and `hm` survive home-manager's own
+  # later `extend` (its docs evaluation would otherwise lose `lib.hm`).
   homeLibFor =
     hm: lib':
-    lib'.extend (
-      _self: _super: {
+    let
+      ext = {
         hm = hm.lib.hm or { };
-      }
-    );
+      };
+    in
+    if lib' ? extend then lib'.extend (_self: _super: ext) else lib' // ext;
+
+  # `specialArgs` for NixOS/nix-darwin, also the base of standalone home
+  # `extraSpecialArgs`. purr's keys override `extraArgs`.
+  mkSpecialArgs =
+    {
+      extraArgs,
+      inputs,
+      namespace,
+      lib,
+      purr,
+      system,
+      host,
+    }:
+    (purrArgs {
+      inherit
+        extraArgs
+        inputs
+        lib
+        namespace
+        ;
+    })
+    // {
+      inherit
+        host
+        purr
+        system
+        ;
+    };
+
+  # Declares `purr.users.<user>.homeConfig` on every NixOS / nix-darwin host,
+  # so modules can set it whether or not the host links a home. The `key`
+  # lets `mkHomeManagerBridge` import it too without a duplicate declaration.
+  purrUsersOptionModule = {
+    _file = toString ./configs.nix;
+    key = "purr::purr-users-option";
+    options.purr.users = mkOption {
+      type = types.attrsOf (
+        types.submodule {
+          options.homeConfig = mkOption {
+            type = types.deferredModule;
+            default = { };
+            description = "Home Manager module imported into this user's bridged home.";
+          };
+        }
+      );
+      default = { };
+      description = ''
+        Per-user Home Manager modules forwarded via the purr bridge. Set
+        `purr.users.<name>.homeConfig` from any NixOS or nix-darwin module to a
+        Home Manager module (attrset or function, with `imports`, `mkIf`, ...)
+        for a user whose `homes/<arch>-<format>/<name>@<host>` is linked.
+      '';
+    };
+  };
+
+  # Build the list of NixOS / nix-darwin modules that wire Home Manager for a
+  # host's linked `homes/<arch>-<format>/<user>@<host>` entries.
+  #
+  # Returns `[ ]` when the host has no matching homes; otherwise returns:
+  #   1. `purrUsersOptionModule`
+  #   2. Home Manager's own NixOS or Darwin module
+  #   3. The bridge config module wiring `home-manager.{useGlobalPkgs,
+  #      useUserPackages, extraSpecialArgs, users}`
+  #   4. On Linux, auto-created `users.users.<user>.isNormalUser = mkDefault true`
+  #      for every non-root linked home
+  mkHomeManagerBridge =
+    {
+      format,
+      isDarwin,
+      matchingHomes,
+      hmInput,
+      homeLib,
+      extraArgs,
+      extraHomeModules,
+      inputs,
+      namespace,
+      system,
+      systemName,
+      purr,
+    }:
+    if matchingHomes == [ ] then
+      [ ]
+    else
+      let
+        hmModule =
+          if format == "darwin" then
+            hmInput.darwinModules.home-manager
+          else
+            hmInput.nixosModules.home-manager;
+
+        # Standalone homes' `purr.meta` shape minus `user`, which can't live in
+        # host-wide `extraSpecialArgs`; the full host meta is `purr.systemMeta`.
+        bridgedHomeMeta = {
+          host = systemName;
+          inherit (purr.meta)
+            arch
+            archFormat
+            format
+            isDarwin
+            isLinux
+            system
+            ;
+        };
+
+        bridgeConfigModule =
+          { config, ... }:
+          {
+            home-manager.useGlobalPkgs = mkDefault true;
+            home-manager.useUserPackages = mkDefault true;
+            # No `lib = homeLib` here: home-manager evaluates bridged homes
+            # through `types.submoduleWith`, and overriding `lib` there drops
+            # `lib.hm` during option collection. The merged lib is exposed as
+            # `purr.lib` instead.
+            # TODO: pass `lib = homeLib` and drop `purr.lib` once home-manager
+            # fixes this upstream.
+            home-manager.extraSpecialArgs = extraArgs // {
+              inherit
+                inputs
+                namespace
+                system
+                ;
+              host = systemName;
+              purr = purr // {
+                meta = bridgedHomeMeta;
+                systemMeta = purr.meta;
+                lib = homeLib;
+              };
+            };
+            home-manager.users = listToAttrs (
+              builtins.map (h: {
+                name = h.user;
+                value = {
+                  imports = extraHomeModules ++ [
+                    (config.purr.users.${h.user}.homeConfig or { })
+                    # Same injection as standalone homes in `buildHomeConfigs`.
+                    {
+                      _module.args.user = h.user;
+                      home.username = mkDefault h.user;
+                      home.homeDirectory = mkDefault (if isDarwin then "/Users/${h.user}" else "/home/${h.user}");
+                    }
+                    h.path
+                  ];
+                };
+              }) matchingHomes
+            );
+          };
+
+        nonRootHomes = builtins.filter (h: h.user != "root") matchingHomes;
+        usersModules = optional (format == "linux" && nonRootHomes != [ ]) {
+          users.users = listToAttrs (
+            builtins.map (h: {
+              name = h.user;
+              value = {
+                isNormalUser = mkDefault true;
+              };
+            }) nonRootHomes
+          );
+        };
+      in
+      [
+        purrUsersOptionModule
+        hmModule
+        bridgeConfigModule
+      ]
+      ++ usersModules;
 
   buildSystemConfigs =
     {
@@ -362,29 +279,36 @@ let
       lib ? baseLib,
       importedPurrLib ? null,
       sharedOverlays ? [ ],
+      systemRegistry ? null,
     }:
     let
       einputs = withEffective inputs effectiveInputs;
 
-      registryInfo = buildSystemRegistry {
-        inherit
-          discoveredHomes
-          discoveredSystems
-          effectiveInputs
-          extraArgs
-          hostsMeta
-          inputs
-          lib
-          namespace
-          ;
-      };
+      # Callers building both systems and homes pass one shared
+      # `systemRegistry` so each host's meta (and its warnings) is evaluated
+      # once; standalone callers get their own.
+      registryInfo =
+        if systemRegistry != null then
+          systemRegistry
+        else
+          buildSystemRegistry {
+            inherit
+              discoveredHomes
+              discoveredSystems
+              effectiveInputs
+              extraArgs
+              hostsMeta
+              inputs
+              lib
+              namespace
+              ;
+          };
       inherit (registryInfo) hostMeta registry;
 
       # Second pass: build the actual system config values. Reads only metadata
       # from `hostMeta` plus the registry for `purr.systemMetas`: no cycles.
       hostEntries = builtins.map (
         {
-          arch,
           archFormat,
           deployable,
           format,
@@ -399,6 +323,7 @@ let
         }:
         let
           sysModule = discoveredSystems.${archFormat}.${systemName};
+          context = "host '${systemName}'";
 
           purr = {
             inherit meta;
@@ -406,216 +331,127 @@ let
           };
 
           # Resolve this host's effective inputs for the roles purr consumes.
-          # `meta.<role>` wins when set; otherwise the conventional key from
-          # the effective inputs (the `inputsFor` result) is used.
+          # `meta.roles.<role>` wins when set; otherwise the conventional key
+          # from the effective inputs (the `inputsFor` result) is used.
           nixpkgsInput = resolveRole {
             effectiveInputs = einputs;
             key = roleKey meta "nixpkgs" "nixpkgs";
-            context = "host '${systemName}'";
+            inherit context;
           };
-          ndKey = roleKey meta "nix-darwin" (defaultNixDarwin einputs);
-          ndInput =
-            if ndKey == null then
-              null
-            else
-              resolveRole {
-                effectiveInputs = einputs;
-                key = ndKey;
-                context = "host '${systemName}'";
-              };
-          hmKey = roleKey meta "home-manager" (defaultHomeManager einputs);
-          hmInput =
-            if hmKey == null then
-              null
-            else
-              resolveRole {
-                effectiveInputs = einputs;
-                key = hmKey;
-                context = "host '${systemName}'";
-              };
+          ndInput = resolveOptionalRole {
+            effectiveInputs = einputs;
+            key = roleKey meta "nix-darwin" (defaultNixDarwin einputs);
+            inherit context;
+          };
+          hmInput = resolveOptionalRole {
+            effectiveInputs = einputs;
+            key = roleKey meta "home-manager" (defaultHomeManager einputs);
+            inherit context;
+          };
+
           # The lib handed to this host's modules follows the host's own
           # nixpkgs (so lib-derived metadata matches), not the global default.
           hostLib = perHostLib {
             effectiveInputs = einputs;
-            inherit importedPurrLib namespace;
-            inherit meta;
-            inherit lib;
+            inherit
+              importedPurrLib
+              lib
+              meta
+              namespace
+              ;
           };
           homeLib = if hmInput != null then homeLibFor hmInput hostLib else null;
 
-          hmModule =
-            if format == "darwin" then
-              hmInput.darwinModules.home-manager
-            else
-              hmInput.nixosModules.home-manager;
-          nonRootHomes = builtins.filter (h: h.user != "root") matchingHomes;
-          homeModules =
-            if matchingHomes != [ ] then
-              [
-                {
-                  options.purr.users = lib.mkOption {
-                    type = lib.types.attrs;
-                    default = { };
-                    description = ''
-                      Per-user home-manager config forwarded via namespace bridge.
-                      Set `purr.users.<name>.homeConfig = { ... }` from any
-                      NixOS module to inject home-manager settings for that
-                      user.  Keys inside `homeConfig` map directly to
-                      home-manager option paths (home.packages, programs.*,
-                      services.*, etc.).
-                    '';
-                  };
-                }
-              ]
-              ++ [
-                hmModule
-                (
-                  {
-                    config,
-                    lib,
-                    ...
-                  }:
-                  let
-                    nsUsers = config.purr.users or { };
-                  in
-                  {
-                    home-manager.useGlobalPkgs = mkDefault true;
-                    home-manager.useUserPackages = mkDefault true;
-                    # NOTE: do NOT set `lib = homeLib` here. Home-manager's
-                    # NixOS module evaluates bridged homes through
-                    # `types.submoduleWith`; overriding `lib` via
-                    # extraSpecialArgs breaks its internal module evaluation
-                    # (e.g. `lib.hm` goes missing during option collection).
-                    # Bridged homes keep home-manager's own extended lib; the
-                    # merged namespace lib is exposed via `purr.lib` instead.
-                    #
-                    # TODO: home-manager upstream regression; once
-                    # submoduleWith + `lib` override stops breaking internal
-                    # module collection, bridged homes can get `lib =
-                    # homeLib` directly and `purr.lib` can be dropped.
-                    home-manager.extraSpecialArgs = extraArgs // {
-                      inherit
-                        inputs
-                        namespace
-                        system
-                        ;
-                      host = systemName;
-                      # Bridged homes get the host's purr, plus a
-                      # `systemMeta` back-link (so the same home module file
-                      # works both standalone and linked to a system) and the
-                      # merged namespace lib as `purr.lib`.
-                      purr = purr // {
-                        systemMeta = purr.meta;
-                        lib = homeLib;
-                      };
-                    };
-                    home-manager.users = builtins.listToAttrs (
-                      builtins.map (h: {
-                        name = h.user;
-                        value = {
-                          imports = extraModules.home or [ ] ++ [
-                            # Bridge: forward <ns>.users.<name>.homeConfig as
-                            # home-manager defaults.  Placed before h.path
-                            # so the home module takes priority.
-                            {
-                              config = nsUsers.${h.user}.homeConfig or { };
-                            }
-                            # Expose the user as a module arg and auto-inject
-                            # username/home (mirrors the standalone
-                            # `homeConfigurations` path in `buildHomeConfigs`).
-                            {
-                              _module.args.user = h.user;
-                              home.username = mkDefault h.user;
-                              home.homeDirectory = mkDefault (if isDarwin then "/Users/${h.user}" else "/home/${h.user}");
-                            }
-                            h.path
-                          ];
-                        };
-                      }) matchingHomes
-                    );
-                  }
-                )
-              ]
-              ++ lib.optional (format == "linux" && nonRootHomes != [ ]) {
-                users.users = builtins.listToAttrs (
-                  builtins.map (h: {
-                    name = h.user;
-                    value = {
-                      isNormalUser = mkDefault true;
-                    };
-                  }) nonRootHomes
-                );
-              }
-            else
-              [ ];
-          # Inject at default priority (not mkDefault): nixpkgs.config and
-          # nixpkgs.overlays both use merge-friendly types (deep merge / list
-          # concat), so a host/home module's own plain `nixpkgs.overlays` or
-          # `nixpkgs.config` at the same priority MERGES with these instead of
-          # silently replacing them. Use mkForce to fully replace.
+          homeModules = mkHomeManagerBridge {
+            inherit
+              extraArgs
+              format
+              hmInput
+              homeLib
+              inputs
+              isDarwin
+              matchingHomes
+              namespace
+              purr
+              system
+              systemName
+              ;
+            extraHomeModules = extraModules.home or [ ];
+          };
+
+          linkedUsers = map (h: h.user) matchingHomes;
+          unlinkedUsersModule =
+            { config, options, ... }:
+            {
+              _file = toString ./configs.nix;
+              config = optionalAttrs (options ? warnings) {
+                warnings = map (
+                  u:
+                  "purr.users.${u} is configured on host '${systemName}', but no matching home was linked for '${u}'; its homeConfig is ignored"
+                ) (builtins.filter (u: !(builtins.elem u linkedUsers)) (builtins.attrNames config.purr.users));
+              };
+            };
+
+          # Default priority, not `mkDefault`: both options merge (deep merge /
+          # list concat), so a host's own plain values combine with these
+          # instead of replacing them. Use `mkForce` to replace.
           systemModules = [
             {
               nixpkgs.config = nixpkgsConfig;
               nixpkgs.overlays = sharedOverlays;
             }
             {
-              options.nixpkgs.system = lib.mkOption {
-                type = lib.types.str;
+              options.nixpkgs.system = mkOption {
+                type = types.str;
                 internal = true;
                 visible = false;
               };
             }
           ];
-          autoInjectModules = lib.optional autoInject {
+          autoInjectModules = optional autoInject {
             networking.hostName = mkDefault systemName;
           };
           extraSystemModules = extraModules.${if format == "darwin" then "darwin" else "nixos"} or [ ];
 
-          baseModules =
-            autoInjectModules ++ systemModules ++ extraSystemModules ++ [ sysModule ] ++ homeModules;
+          modules =
+            autoInjectModules
+            ++ systemModules
+            ++ [
+              purrUsersOptionModule
+              unlinkedUsersModule
+            ]
+            ++ extraSystemModules
+            ++ [ sysModule ]
+            ++ homeModules;
+          specialArgs = mkSpecialArgs {
+            inherit
+              extraArgs
+              inputs
+              namespace
+              purr
+              system
+              ;
+            host = systemName;
+            lib = hostLib;
+          };
+
           value =
             if format == "linux" then
               nixpkgsInput.lib.nixosSystem {
-                inherit system;
-                modules = baseModules;
-                specialArgs =
-                  (purrArgs {
-                    inherit
-                      extraArgs
-                      inputs
-                      namespace
-                      ;
-                    lib = hostLib;
-                  })
-                  // {
-                    inherit
-                      purr
-                      system
-                      ;
-                    host = systemName;
-                  };
+                inherit
+                  modules
+                  specialArgs
+                  system
+                  ;
               }
             else if format == "darwin" then
               if ndInput != null then
                 ndInput.lib.darwinSystem {
-                  inherit system;
-                  modules = baseModules;
-                  specialArgs =
-                    (purrArgs {
-                      inherit
-                        extraArgs
-                        inputs
-                        namespace
-                        ;
-                      lib = hostLib;
-                    })
-                    // {
-                      inherit
-                        purr
-                        system
-                        ;
-                      host = systemName;
-                    };
+                  inherit
+                    modules
+                    specialArgs
+                    system
+                    ;
                 }
               else
                 throw "darwin system '${systemName}' requires a nix-darwin input (add inputs.nix-darwin or inputs.darwin, or set meta.roles.nix-darwin)"
@@ -635,29 +471,36 @@ let
       ) hostMeta;
 
       deployableEntries = builtins.filter (e: e.deployable) hostEntries;
+      byOutputKey = groupBy ({ outputKey, ... }: outputKey) deployableEntries;
 
       configs = mapAttrs (
         _outputKey: entries:
         listToAttrs (
-          builtins.map ({ systemName, value, ... }: {
-            name = systemName;
-            inherit value;
-          }) entries
+          builtins.map (
+            { systemName, value, ... }:
+            {
+              name = systemName;
+              inherit value;
+            }
+          ) entries
         )
-      ) (groupBy ({ outputKey, ... }: outputKey) deployableEntries);
+      ) byOutputKey;
 
       # host -> system, so hydraJobs can group configs by system without
-      # forcing `cfg.pkgs` (reading cfg.pkgs.system evaluates nixpkgs/stdenv
+      # forcing `cfg.pkgs` (reading `cfg.pkgs.system` evaluates nixpkgs/stdenv
       # just to obtain a string that is already known here).
       configSystems = mapAttrs (
         _outputKey: entries:
         listToAttrs (
-          builtins.map ({ systemName, system, ... }: {
-            name = systemName;
-            value = system;
-          }) entries
+          builtins.map (
+            { systemName, system, ... }:
+            {
+              name = systemName;
+              value = system;
+            }
+          ) entries
         )
-      ) (groupBy ({ outputKey, ... }: outputKey) deployableEntries);
+      ) byOutputKey;
     in
     configs
     // {
@@ -689,165 +532,150 @@ let
       lib ? baseLib,
       importedPurrLib ? null,
       sharedOverlays ? [ ],
+      systemRegistry ? null,
     }:
     let
       einputs = withEffective inputs effectiveInputs;
-      hm = einputs.home-manager or einputs.homeManager or null;
-    in
-    if hm != null then
-      let
-        registryInfo = buildSystemRegistry {
-          inherit
-            discoveredHomes
-            discoveredSystems
-            effectiveInputs
-            extraArgs
-            hostsMeta
-            inputs
-            lib
-            namespace
-            ;
-        };
-        inherit (registryInfo) registry;
-      in
-      builtins.listToAttrs (
-        concatMap (
-          archFormat:
-          let
-            parsed = parseArchFormat archFormat;
-            inherit (parsed) arch format;
-            system =
-              if format == "darwin" then
-                "${arch}-darwin"
-              else if format == "linux" then
-                "${arch}-linux"
-              else
-                throw "unsupported format '${format}' in homes directory: purr only supports 'linux' and 'darwin'.";
-          in
-          builtins.map (userHost: {
-            name = userHost;
-            value =
-              let
-                hostParsed = parseUserHost userHost;
-                isDarwin = lib.hasSuffix "darwin" archFormat;
-                systemMeta = registry.${hostParsed.host} or null;
-                # A home inherits its linked system's nixpkgs role; without a
-                # matching system it falls back to the effective-input default.
-                nixpkgsInput = resolveRole {
-                  effectiveInputs = einputs;
-                  key = roleKey systemMeta "nixpkgs" "nixpkgs";
-                  context = "home '${userHost}'";
-                };
-                pkgs = import nixpkgsInput {
-                  inherit system;
-                  config = nixpkgsConfig;
-                  overlays = sharedOverlays;
-                };
-                # The lib purr exposes to home modules follows the home's own
-                # nixpkgs. home-manager's own evaluation lib stays on the
-                # caller-provided merged lib (matching home-manager's pinned
-                # nixpkgs), so per-host replacement only surfaces via `purr.lib`.
-                hostLib = perHostLib {
-                  effectiveInputs = einputs;
-                  meta = systemMeta;
-                  inherit importedPurrLib namespace;
-                  inherit lib;
-                };
-                hmEvalLib = homeLibFor hm lib;
-                purrLib = homeLibFor hm hostLib;
-                autoInjectModules = lib.optional autoInject {
-                  home.username = mkDefault hostParsed.user;
-                  home.homeDirectory = mkDefault (
-                    if isDarwin then "/Users/${hostParsed.user}" else "/home/${hostParsed.user}"
-                  );
-                };
-                purr = {
-                  meta = {
-                    inherit (hostParsed) user host;
-                    inherit
-                      arch
-                      archFormat
-                      format
-                      isDarwin
-                      system
-                      ;
-                    isLinux = !isDarwin;
-                  };
-                  inherit systemMeta;
-                  systemMetas = registry;
-                  # The merged namespace lib, uniformly available in both
-                  # standalone and bridged homes (bridged homes can't get it
-                  # as `lib`; see the TODO above).
-                  lib = purrLib;
-                };
-              in
-              hm.lib.homeManagerConfiguration {
-                inherit pkgs;
-                # home-manager defaults `lib` to `pkgs.lib`, which lacks the
-                # `hm` extension its own modules expect (e.g. mako.nix uses
-                # `lib.hm.deprecations.mkSettingsRenamedOptionModules`). Hand it
-                # the merged lib with `hm` re-added.
-                lib = hmEvalLib;
-                modules =
-                  autoInjectModules ++ extraModules.home or [ ] ++ [ discoveredHomes.${archFormat}.${userHost} ];
-                extraSpecialArgs =
-                  (purrArgs {
-                    inherit
-                      extraArgs
-                      inputs
-                      namespace
-                      ;
-                    lib = hmEvalLib;
-                  })
-                  // {
-                    inherit
-                      purr
-                      system
-                      ;
-                    inherit (hostParsed) host user;
-                  };
-              };
-          }) (builtins.attrNames discoveredHomes.${archFormat} or { })
-        ) (builtins.attrNames discoveredHomes)
-      )
-    else
-      { };
-  imagesFromConfigs =
-    imageRecipes: systems:
-    let
-      filtered =
-        if systems == null then
-          imageRecipes
-        else
-          filterAttrs (_: recipe: elem recipe.system systems) imageRecipes;
+      defaultHmKey =
+        let
+          key = defaultHomeManager einputs;
+        in
+        if key != null && einputs.${key} != null then key else null;
 
-      # Build the structure from the *declared* formats (recipe.images) so that
-      # enumerating image jobs does not force the host's system config. The
-      # existence check is deferred to the leaf, which is only evaluated when
-      # that specific image is requested.
-      scanHost =
-        _host: recipe:
-        foldl' (
-          acc: format:
-          acc
-          // {
-            ${format} =
-              recipe.cfg.config.system.build.images.${format}
-                or (throw "image format '${format}' is declared in meta images but not provided by the host config");
-          }
-        ) { } recipe.images;
+      registryInfo =
+        if systemRegistry != null then
+          systemRegistry
+        else
+          buildSystemRegistry {
+            inherit
+              discoveredHomes
+              discoveredSystems
+              effectiveInputs
+              extraArgs
+              hostsMeta
+              inputs
+              lib
+              namespace
+              ;
+          };
+      inherit (registryInfo) registry;
+
+      buildHome =
+        archFormat: userHost:
+        let
+          parsed = parseArchFormat archFormat;
+          inherit (parsed) arch format;
+          system =
+            if format == "darwin" then
+              "${arch}-darwin"
+            else if format == "linux" then
+              "${arch}-linux"
+            else
+              throw "unsupported format '${format}' in homes directory: purr only supports 'linux' and 'darwin'.";
+          hostParsed = parseUserHost userHost;
+          isDarwin = hasSuffix "darwin" archFormat;
+          context = "home '${userHost}'";
+          systemMeta = registry.${hostParsed.host} or null;
+          # A home inherits its linked system's roles; without a matching
+          # system it falls back to the effective-input defaults.
+          hmKey = roleKey systemMeta "home-manager" defaultHmKey;
+          hm = resolveRole {
+            effectiveInputs = einputs;
+            key = hmKey;
+            inherit context;
+          };
+          nixpkgsInput = resolveRole {
+            effectiveInputs = einputs;
+            key = roleKey systemMeta "nixpkgs" "nixpkgs";
+            inherit context;
+          };
+          pkgs = import nixpkgsInput {
+            inherit system;
+            config = nixpkgsConfig;
+            overlays = sharedOverlays;
+          };
+          # The lib purr exposes to home modules follows the home's own
+          # nixpkgs. home-manager's own evaluation lib stays on the
+          # caller-provided merged lib (matching home-manager's pinned
+          # nixpkgs), so per-host replacement only surfaces via `purr.lib`.
+          hostLib = perHostLib {
+            effectiveInputs = einputs;
+            meta = systemMeta;
+            inherit
+              importedPurrLib
+              lib
+              namespace
+              ;
+          };
+          hmEvalLib = homeLibFor hm lib;
+          purrLib = homeLibFor hm hostLib;
+          autoInjectModules = optional autoInject {
+            home.username = mkDefault hostParsed.user;
+            home.homeDirectory = mkDefault (
+              if isDarwin then "/Users/${hostParsed.user}" else "/home/${hostParsed.user}"
+            );
+          };
+          purr = {
+            meta = {
+              inherit (hostParsed) user host;
+              inherit
+                arch
+                archFormat
+                format
+                isDarwin
+                system
+                ;
+              isLinux = !isDarwin;
+            };
+            inherit systemMeta;
+            systemMetas = registry;
+            # Also set for bridged homes, which can't get it as `lib`
+            # (see `mkHomeManagerBridge`).
+            lib = purrLib;
+          };
+        in
+        optional (hmKey != null) {
+          name = userHost;
+          value = hm.lib.homeManagerConfiguration {
+            inherit pkgs;
+            # home-manager's default `pkgs.lib` lacks the `hm` extension
+            # its own modules use (`lib.hm.deprecations`, ...).
+            lib = hmEvalLib;
+            modules =
+              autoInjectModules ++ extraModules.home or [ ] ++ [ discoveredHomes.${archFormat}.${userHost} ];
+            extraSpecialArgs =
+              (mkSpecialArgs {
+                inherit
+                  extraArgs
+                  inputs
+                  namespace
+                  purr
+                  system
+                  ;
+                inherit (hostParsed) host;
+                lib = hmEvalLib;
+              })
+              // {
+                inherit (hostParsed) user;
+              };
+          };
+        };
     in
-    filterAttrs (_: v: v != { }) (builtins.mapAttrs scanHost filtered);
+    listToAttrs (
+      concatMap (
+        archFormat:
+        concatMap (buildHome archFormat) (builtins.attrNames discoveredHomes.${archFormat} or { })
+      ) (builtins.attrNames discoveredHomes)
+    );
 in
 {
   inherit
     buildHomeConfigs
     buildSystemConfigs
-    buildSystemRegistry
-    findMatchingHomes
-    formatOutputKey
-    imagesFromConfigs
-    parseArchFormat
-    parseUserHost
+    homeLibFor
+    mkHomeManagerBridge
+    mkSpecialArgs
+    perHostLib
+    purrUsersOptionModule
     ;
 }
