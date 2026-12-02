@@ -1,124 +1,85 @@
-# Unit tests for lib/resolveDir.nix: directory auto-detection.
 { lib }:
 let
-  resolver = import ../../lib/resolveDir.nix {
-    inherit lib;
-  };
+  h = import ../helpers.nix { inherit lib; };
+  inherit (h) assertEq assertSubset mkSuite;
+  inherit (h.purr) resolveDir resolveDirs;
 
-  fixturesDir = ../fixtures;
+  fixtures = ../fixtures;
 
   allNull = {
+    appsDir = null;
     checksDir = null;
-    shellsDir = null;
+    formatterDir = null;
+    homesDir = null;
+    hydraJobsDir = null;
+    legacyPackagesDir = null;
+    libDir = null;
     overlaysDir = null;
     packagesDir = null;
-    appsDir = null;
-    templatesDir = null;
-    formatterDir = null;
-    legacyPackagesDir = null;
+    shellsDir = null;
     systemsDir = null;
-    homesDir = null;
-    libDir = null;
-    hydraJobsDir = null;
+    templatesDir = null;
+  };
+
+  expectedAutoDetected = {
+    appsDir = null;
+    checksDir = null;
+    formatterDir = null;
+    homesDir = "homes";
+    hydraJobsDir = "hydraJobs";
+    legacyPackagesDir = null;
+    libDir = "lib";
+    overlaysDir = "overlays";
+    packagesDir = "packages";
+    shellsDir = null;
+    systemsDir = "systems";
+    templatesDir = "templates";
   };
 in
-{
+mkSuite {
   resolveDir = {
-    tests = {
-      "returns the explicitly set dir" = {
-        expr = resolver.resolveDir fixturesDir "explicit" [ "auto1" ];
-        expected = "explicit";
-      };
-      "detects an existing dir from candidates" = {
-        expr = resolver.resolveDir fixturesDir null [
-          "homes"
-          "nonexistent"
-        ];
-        expected = "homes";
-      };
-      "returns the first matching candidate" = {
-        expr = resolver.resolveDir fixturesDir null [
-          "systems"
-          "homes"
-        ];
-        expected = "systems";
-      };
-      "returns null when no candidate exists" = {
-        expr = resolver.resolveDir fixturesDir null [
-          "nonexistent"
-          "also-nope"
-        ];
-        expected = null;
-      };
-    };
+    "returns explicit dir without checking candidates" = assertEq (resolveDir fixtures "custom" [
+      "systems"
+    ]) "custom";
+
+    "picks the first existing candidate" = assertEq (resolveDir fixtures null [
+      "systems"
+      "homes"
+    ]) "systems";
+
+    "falls back to a later candidate when earlier ones do not exist" = assertEq (resolveDir fixtures
+      null
+      [
+        "missing"
+        "homes"
+      ]
+    ) "homes";
+
+    "returns null when no candidate exists" = assertEq (resolveDir fixtures null [
+      "missing"
+      "also-missing"
+    ]) null;
+
+    "returns null for empty candidate list" = assertEq (resolveDir fixtures null [ ]) null;
   };
 
   resolveDirs = {
-    tests = {
-      "resolves known dirs from fixtures" = {
-        expr =
-          let
-            result = resolver.resolveDirs fixturesDir allNull;
-          in
-          {
-            systems = result.systemsDir;
-            homes = result.homesDir;
-            lib = result.libDir;
-            packages = result.packagesDir;
-            hydraJobs = result.hydraJobsDir;
-          };
-        expected = {
-          systems = "systems";
-          homes = "homes";
-          lib = "lib";
-          packages = "packages";
-          hydraJobs = "hydraJobs";
+    "auto-detects all conventional dirs when cfg values are null" =
+      assertEq (resolveDirs fixtures allNull) expectedAutoDetected;
+
+    "treats missing cfg keys as null" = assertEq (resolveDirs fixtures { }) expectedAutoDetected;
+
+    "applies explicit overrides from partial cfg while auto-detecting the rest" =
+      assertSubset
+        (resolveDirs fixtures {
+          systemsDir = "hosts";
+          checksDir = "my-checks";
+        })
+        {
+          systemsDir = "hosts";
+          checksDir = "my-checks";
+          homesDir = "homes";
+          appsDir = null;
         };
-      };
-      "resolves null for dirs not present in fixtures" = {
-        expr =
-          let
-            result = resolver.resolveDirs fixturesDir allNull;
-          in
-          {
-            checks = result.checksDir;
-            shells = result.shellsDir;
-            apps = result.appsDir;
-            formatter = result.formatterDir;
-            legacyPackages = result.legacyPackagesDir;
-          };
-        expected = {
-          checks = null;
-          shells = null;
-          apps = null;
-          formatter = null;
-          legacyPackages = null;
-        };
-      };
-      "respects explicit dir overrides" = {
-        expr =
-          let
-            result = resolver.resolveDirs fixturesDir (
-              allNull
-              // {
-                systemsDir = "explicit-systems";
-              }
-            );
-          in
-          result.systemsDir;
-        expected = "explicit-systems";
-      };
-      "shells falls back to devShells candidate" = {
-        expr =
-          let
-            result = resolver.resolveDir (fixturesDir + "/modules") null [
-              "shells"
-              "devShells"
-            ];
-          in
-          result;
-        expected = null;
-      };
-    };
   };
 }

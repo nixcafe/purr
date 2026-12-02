@@ -1,232 +1,136 @@
+# Directory-driven discovery of modules, systems, homes, libs and packages.
+#
+# Every function is pure over the filesystem and returns paths only; nothing
+# here imports or evaluates the discovered files.
 { fs, lib, ... }:
 let
   inherit (lib)
+    concatLists
     concatMap
     filterAttrs
+    genAttrs
     hasSuffix
-    head
+    mapAttrs
+    optional
+    recursiveUpdate
     removePrefix
-    removeSuffix
+    setAttrByPath
     splitString
-    tail
+    unique
+    zipAttrsWith
     ;
 
-  inherit (fs)
-    getDefaultNixFiles
-    ;
+  inherit (fs) getDefaultNixFiles listSubdirs;
 
-  readDirModules =
+  # defaultNixOf :: Path -> AttrSet Path
+  #
+  # `{ <name> = <dir>/<name>/default.nix; }` for each immediate sub-directory
+  # of `dir` that has a `default.nix`.
+  defaultNixOf =
     dir:
-    let
-      entries = builtins.readDir dir;
-      entryNames = builtins.attrNames entries;
-      hasDefault = builtins.elem "default.nix" entryNames;
+    genAttrs (builtins.filter (name: builtins.pathExists (dir + "/${name}/default.nix")) (
+      listSubdirs dir
+    )) (name: dir + "/${name}/default.nix");
 
-      subDirs = builtins.filter (n: builtins.elem entries.${n} [ "directory" ]) entryNames;
-      subResults = builtins.listToAttrs (
-        builtins.map (d: {
-          name = d;
-          value = readDirModules (dir + "/${d}");
-        }) subDirs
-      );
-    in
-    if hasDefault then
-      subResults
-      // {
-        _module = dir + "/default.nix";
-      }
-    else
-      subResults;
-
-  mergeModuleTree =
-    lhs: rhs:
-    lhs
-    // builtins.mapAttrs (
-      k: vRhs:
-      if k == "_module" && lhs ? "_module" then
-        let
-          extractPaths = v: if builtins.isPath v then [ v ] else v.imports or [ v ];
-          paths = extractPaths lhs._module ++ extractPaths vRhs;
-        in
-        {
-          imports = paths;
-        }
-      else if !(lhs ? ${k}) then
-        vRhs
-      else
-        let
-          vLhs = lhs.${k};
-        in
-        if builtins.isAttrs vLhs && builtins.isAttrs vRhs then
-          mergeModuleTree vLhs vRhs
-        else if !builtins.isAttrs vLhs && builtins.isAttrs vRhs then
-          vRhs
-          // {
-            _module = {
-              imports = [ vLhs ];
-            };
-          }
-        else if builtins.isAttrs vLhs && !builtins.isAttrs vRhs then
-          vLhs
-          // {
-            _module = {
-              imports = [ vRhs ];
-            };
-          }
-        else
-          vRhs
-    ) rhs;
-
+  # findModules :: Path -> String -> AttrSet [Path]
+  #
+  # Flat, one-level discovery of top-level modules under `<parentDir>/<type>`:
+  # each immediate sub-directory `<name>` maps to every `default.nix` found at
+  # or below it (pre-order, siblings sorted). Sub-directories without any
+  # `default.nix` are omitted. `{ }` when the directory does not exist.
   findModules =
     parentDir: type:
     let
       dir = parentDir + "/${type}";
-      dirExists = builtins.pathExists dir;
     in
-    if dirExists then readDirModules dir else { };
+    filterAttrs (_: paths: paths != [ ]) (
+      genAttrs (listSubdirs dir) (name: map (file: file.path) (getDefaultNixFiles (dir + "/${name}")))
+    );
 
+  # discoverModules :: Path -> AttrSet [String] -> AttrSet (AttrSet [Path])
+  #
+  # For each output kind in `moduleTypes` (e.g. `nixos = [ "nixos" "shared" ]`),
+  # merges `findModules` across the listed sub-directories. A top-level name
+  # present in several of them gets their paths concatenated in `moduleTypes`
+  # order, deduplicated.
+  discoverModules =
+    modulesDir: moduleTypes:
+    mapAttrs (
+      _: types: zipAttrsWith (_: lists: unique (concatLists lists)) (map (findModules modulesDir) types)
+    ) moduleTypes;
+
+  # findModulesLib :: Path -> String -> AttrSet (nested) Path
+  #
+  # Nested attrset mirroring the directory layout of `<parentDir>/<type>`,
+  # with each leaf the directory's `default.nix`. The root `default.nix` is
+  # excluded (callers import it separately). Sibling sub-trees are merged
+  # recursively, so `strings/upper` and `strings/lower` coexist.
   findModulesLib =
     parentDir: type:
     let
       dir = parentDir + "/${type}";
-      dirExists = builtins.pathExists dir;
+      entryOf =
+        file:
+        let
+          parts = builtins.filter (part: part != "") (
+            splitString "/" (removePrefix (toString dir) (toString file.relPath))
+          );
+        in
+        if parts == [ ] then { } else setAttrByPath parts file.path;
     in
-    if dirExists then
-      let
-        files = getDefaultNixFiles dir;
-        setNested =
-          parts: val: if parts == [ ] then val else { ${head parts} = setNested (tail parts) val; };
-        entryFromFile =
-          file:
-          let
-            # Relative path of the file's directory below `dir`.  The root
-            # `default.nix` (relPath == dir) is intentionally excluded here;
-            # callers import it separately (e.g. `buildImportedPurrLib`'s
-            # `rootModule`).
-            relPath = removePrefix (toString dir) (toString file.relPath);
-            parts = builtins.filter (p: p != "") (splitString "/" relPath);
-          in
-          if parts == [ ] then { } else setNested parts file.path;
-      in
-      builtins.foldl' (acc: item: acc // entryFromFile item) { } files
-    else
-      { };
+    builtins.foldl' (acc: file: recursiveUpdate acc (entryOf file)) { } (getDefaultNixFiles dir);
 
-  findModulesFlat =
-    parentDir: type:
-    let
-      dir = parentDir + "/${type}";
-      dirExists = builtins.pathExists dir;
-    in
-    if dirExists then
-      let
-        entries = builtins.readDir dir;
-        subDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") entries);
-        modules = builtins.filter (d: builtins.pathExists (dir + "/${d}/default.nix")) subDirs;
-      in
-      builtins.listToAttrs (
-        builtins.map (d: {
-          name = d;
-          value = dir + "/${d}/default.nix";
-        }) modules
-      )
-    else
-      { };
+  # findModulesFlat :: Path -> String -> AttrSet Path
+  #
+  # `{ <name> = <parentDir>/<type>/<name>/default.nix; }`, one level deep.
+  findModulesFlat = parentDir: type: defaultNixOf (parentDir + "/${type}");
 
+  # findModulesByName :: Path -> String -> AttrSet Path
+  #
+  # nixpkgs-style `by-name` layout: `<parentDir>/<type>/by-name/<shard>/<name>/package.nix`
+  # becomes `{ <name> = <path>; }` across all shards.
   findModulesByName =
     parentDir: type:
     let
       dir = parentDir + "/${type}/by-name";
+      scanShard =
+        shard:
+        let
+          shardDir = dir + "/${shard}";
+        in
+        genAttrs (builtins.filter (name: builtins.pathExists (shardDir + "/${name}/package.nix")) (
+          listSubdirs shardDir
+        )) (name: shardDir + "/${name}/package.nix");
     in
-    if builtins.pathExists dir then
-      let
-        entries = builtins.readDir dir;
-        shardDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") entries);
-        scanShard =
-          shard:
-          let
-            shardDir = dir + "/${shard}";
-            shardEntries = builtins.readDir shardDir;
-            pkgDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") shardEntries);
-            packages = builtins.filter (d: builtins.pathExists (shardDir + "/${d}/package.nix")) pkgDirs;
-          in
-          builtins.listToAttrs (
-            builtins.map (d: {
-              name = d;
-              value = shardDir + "/${d}/package.nix";
-            }) packages
-          );
-      in
-      builtins.foldl' (acc: shard: acc // scanShard shard) { } shardDirs
-    else
-      { };
+    builtins.foldl' (acc: shard: acc // scanShard shard) { } (listSubdirs dir);
 
+  # validateByName :: Path -> String -> [{ name :: String; shard :: String; error :: String; }]
+  #
+  # Reports `by-name` entries in the wrong shard (the shard must be the first
+  # two characters of the name) or lacking a `package.nix`.
   validateByName =
     parentDir: type:
     let
       dir = parentDir + "/${type}/by-name";
+      expectedShard = name: builtins.substring 0 2 name;
+      errorsFor =
+        shard: name:
+        let
+          shardDir = dir + "/${shard}";
+          mkError = error: { inherit name shard error; };
+        in
+        optional (expectedShard name != shard) (
+          mkError "shard mismatch: package '${name}' is in shard '${shard}', expected shard '${expectedShard name}'"
+        )
+        ++ optional (!builtins.pathExists (shardDir + "/${name}/package.nix")) (
+          mkError "missing package.nix: package '${name}' has no package.nix"
+        );
     in
-    if builtins.pathExists dir then
-      let
-        entries = builtins.readDir dir;
-        shardDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") entries);
+    concatMap (shard: concatMap (errorsFor shard) (listSubdirs (dir + "/${shard}"))) (listSubdirs dir);
 
-        expectedShard =
-          name:
-          let
-            slen = builtins.stringLength name;
-            len = if slen > 1 then 2 else slen;
-          in
-          builtins.substring 0 len name;
-
-        shardErrors =
-          shard:
-          let
-            shardDir = dir + "/${shard}";
-            shardEntries = builtins.readDir shardDir;
-            pkgDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") shardEntries);
-          in
-          concatMap (
-            name:
-            let
-              mismatch = expectedShard name != shard;
-              noPkg = !builtins.pathExists (shardDir + "/${name}/package.nix");
-            in
-            (
-              if mismatch then
-                [
-                  {
-                    inherit name shard;
-                    error = "shard mismatch: package '${name}' is in shard '${shard}', expected shard '${expectedShard name}'";
-                  }
-                ]
-              else
-                [ ]
-            )
-            ++ (
-              if noPkg then
-                [
-                  {
-                    inherit name shard;
-                    error = "missing package.nix: package '${name}' has no package.nix";
-                  }
-                ]
-              else
-                [ ]
-            )
-          ) pkgDirs;
-      in
-      concatMap shardErrors shardDirs
-    else
-      [ ];
-
-  discoverModules =
-    modulesDir: dirMap:
-    let
-      collect = types: builtins.foldl' (acc: t: mergeModuleTree acc (findModules modulesDir t)) { } types;
-    in
-    builtins.mapAttrs (_: collect) dirMap;
-
+  # loadModules :: Path -> [Path]
+  #
+  # Every `.nix` file at or below `path`, files before sub-directories.
   loadModules =
     path:
     let
@@ -234,101 +138,67 @@ let
       nixFiles = builtins.attrNames (
         filterAttrs (name: type: type == "regular" && hasSuffix ".nix" name) entries
       );
-      dirs = builtins.attrNames (filterAttrs (_name: type: type == "directory") entries);
-      current = builtins.map (name: path + "/${name}") nixFiles;
-      sub = concatMap (name: loadModules (path + "/${name}")) dirs;
     in
-    current ++ sub;
+    map (name: path + "/${name}") nixFiles
+    ++ concatMap (name: loadModules (path + "/${name}")) (listSubdirs path);
 
+  # collectModules :: AttrSet -> [Module]
+  #
+  # Flattens a (possibly nested) attrset of modules into a list. Paths,
+  # functions and attrsets that look like modules are leaves; any other
+  # attrset is descended into.
   collectModules =
     attrs:
     let
-      isModule = value: builtins.isAttrs value && (value ? imports || value ? options || value ? config);
+      moduleAttrs = [
+        "_class"
+        "_file"
+        "config"
+        "disabledModules"
+        "imports"
+        "key"
+        "options"
+      ];
       isLeaf =
         value:
-        !builtins.isAttrs value || builtins.isFunction value || builtins.isPath value || isModule value;
+        !builtins.isAttrs value || lib.isFunction value || builtins.any (attr: value ? ${attr}) moduleAttrs;
     in
     concatMap (value: if isLeaf value then [ value ] else collectModules value) (
       builtins.attrValues attrs
     );
 
-  discoverSystems =
+  # discoverScopedDirs :: Path -> String -> AttrSet (AttrSet Path)
+  #
+  # Two-level `<parentDir>/<type>/<scope>/<name>/default.nix` layout, e.g.
+  # `systems/x86_64-linux/host`, as `{ <scope>.<name> = <path>; }`. `{ }` when
+  # the directory does not exist.
+  discoverScopedDirs =
     parentDir: type:
     let
       dir = parentDir + "/${type}";
-      dirExists = builtins.pathExists dir;
     in
-    if dirExists then
-      let
-        entries = builtins.readDir dir;
-        archDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") entries);
-        scanArch =
-          archFormat:
-          let
-            archDir = dir + "/${archFormat}";
-            archEntries = builtins.readDir archDir;
-            subDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") archEntries);
-            systems = builtins.filter (d: builtins.pathExists (archDir + "/${d}/default.nix")) subDirs;
-          in
-          {
-            name = archFormat;
-            value = builtins.listToAttrs (
-              builtins.map (d: {
-                name = d;
-                value = archDir + "/${d}/default.nix";
-              }) systems
-            );
-          };
-      in
-      builtins.listToAttrs (builtins.map scanArch archDirs)
-    else
-      { };
+    genAttrs (listSubdirs dir) (scope: defaultNixOf (dir + "/${scope}"));
 
-  discoverHomes =
-    parentDir: type:
-    let
-      dir = parentDir + "/${type}";
-      dirExists = builtins.pathExists dir;
-    in
-    if dirExists then
-      let
-        entries = builtins.readDir dir;
-        archDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") entries);
-        scanArch =
-          arch:
-          let
-            archDir = dir + "/${arch}";
-            archEntries = builtins.readDir archDir;
-            subDirs = builtins.attrNames (filterAttrs (_: t: t == "directory") archEntries);
-            homes = builtins.filter (d: builtins.pathExists (archDir + "/${d}/default.nix")) subDirs;
-          in
-          {
-            name = arch;
-            value = builtins.listToAttrs (
-              builtins.map (d: {
-                name = d;
-                value = archDir + "/${d}/default.nix";
-              }) homes
-            );
-          };
-      in
-      builtins.listToAttrs (builtins.map scanArch archDirs)
-    else
-      { };
+  # discoverSystems :: Path -> String -> AttrSet (AttrSet Path)
+  #   `{ <arch>-<format>.<host> = <path>; }`
+  discoverSystems = discoverScopedDirs;
+
+  # discoverHomes :: Path -> String -> AttrSet (AttrSet Path)
+  #   `{ <arch>-<format>.<user>@<host> = <path>; }`
+  discoverHomes = discoverScopedDirs;
 in
 {
   inherit
     collectModules
     discoverHomes
     discoverModules
+    discoverScopedDirs
     discoverSystems
     findModules
     findModulesByName
     findModulesFlat
     findModulesLib
     loadModules
-    mergeModuleTree
-    readDirModules
     validateByName
     ;
 }

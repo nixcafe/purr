@@ -1,627 +1,518 @@
-# Unit tests for lib/mkFlake.nix.
-#
-# Uses the same input wiring as the integration harness but with simple
-# inspectable mocks (functions returning their args) instead of the real
-# evalModules, so option-level behaviors are checked cheaply.
 { lib }:
 let
-  attrsMod = import ../../lib/attrs.nix;
-  systemsMod = import ../../lib/systems.nix;
-  fs = import ../../lib/fs.nix;
+  inherit (import ../helpers.nix { inherit lib; })
+    assertAttrNames
+    assertEq
+    assertFalse
+    assertSubset
+    mkMockInputs
+    mkMockNixpkgs
+    mkFlake
+    mkSuite
+    ;
 
-  mods = import ../../lib/modules.nix {
-    inherit fs lib;
+  fixtures = ../fixtures;
+  project = ../integration/project;
+  # No conventional directories below it, so nothing is discovered.
+  emptyProject = ../fixtures/empty;
+
+  inputs = mkMockInputs { eval = true; };
+
+  flake =
+    args:
+    mkFlake (
+      {
+        inherit inputs;
+        src = fixtures;
+      }
+      // args
+    );
+  # The same flake with `pkgs` handed out by `outputsBuilder`.
+  probe =
+    args: expr: (flake (args // { outputsBuilder = { pkgs, ... }: { probe = expr pkgs; }; })).probe;
+
+  unstable = mkMockNixpkgs { pkgs = system: { git = "git-unstable-${system}"; }; };
+  inputsWithUnstable = inputs // {
+    nixpkgs-unstable = unstable;
   };
 
-  confs = import ../../lib/configs.nix {
-    inherit lib;
+  # A derivation as far as `lib.isDerivation` can tell.
+  drv = name: {
+    type = "derivation";
+    inherit name;
   };
 
-  nsm = import ../../lib/namespacedModules.nix;
-
-  resolver = import ../../lib/resolveDir.nix {
-    inherit lib;
-  };
-
-  libBuilder = import ../../lib/purrLib.nix {
-    inherit lib;
-    attrs = attrsMod;
-    modules = mods;
-    namespacedModules = nsm;
-  };
-
-  autoMods = import ../../lib/autoModules.nix {
-    modules = mods;
-  };
-
-  mkFlakeLib = import ../../lib/mkFlake.nix {
-    inherit
-      lib
-      autoMods
-      ;
-    attrs = attrsMod;
-    confs = confs;
-    mods = mods;
-    nsm = nsm;
-    purrLib = libBuilder;
-    resolveDir = resolver;
-    systems = systemsMod;
-  };
-
-  inherit (mkFlakeLib) mkFlake;
-
-  fixturesDir = ../fixtures;
-
-  nixosSystem = args: args;
-
-  homeManagerConfiguration = args: args;
-
-  darwinSystem = args: args;
-
-  nixpkgsInput = {
-    outPath = ../integration/mocks/nixpkgs;
-    __toString = self: self.outPath;
-    lib = lib // {
-      inherit nixosSystem;
-    };
-  };
-
-  nixpkgsUnstableInput = {
-    outPath = ../integration/mocks/nixpkgs-unstable;
-    __toString = self: self.outPath;
-    lib = lib // {
-      inherit nixosSystem;
-    };
-  };
-
-  homeManagerInput = {
-    lib = {
-      inherit homeManagerConfiguration;
-    };
-    nixosModules.home-manager = {
-      _file = "mock-home-manager";
-    };
-    darwinModules.home-manager = {
-      _file = "mock-home-manager-darwin";
-    };
-  };
-
-  nixDarwinInput = {
-    lib = {
-      inherit darwinSystem;
-    };
-  };
-
-  inputsBase = {
-    nixpkgs = nixpkgsInput;
-  };
-
-  inputsWithHome = {
-    nixpkgs = nixpkgsInput;
-    home-manager = homeManagerInput;
-  };
-
-  inputsAll = {
-    nixpkgs = nixpkgsInput;
-    home-manager = homeManagerInput;
-    nix-darwin = nixDarwinInput;
-  };
-
-  inputsWithUnstable = inputsBase // {
-    nixpkgs-unstable = nixpkgsUnstableInput;
-  };
+  names = builtins.attrNames;
 in
-{
-  # ---- systems discovery ----
-  systemsOnly = {
-    tests = {
-      "discovers myhost into nixosConfigurations" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              systemsDir = "systems";
-              autoInject = false;
-            };
-          in
-          builtins.attrNames (result.nixosConfigurations or { });
-        expected = [ "myhost" ];
-      };
-      "system config carries modules and specialArgs" = {
-        expr =
-          let
-            cfg =
-              (mkFlake {
-                inputs = inputsBase;
-                src = fixturesDir;
-                systemsDir = "systems";
-                autoInject = false;
-              }).nixosConfigurations.myhost;
-          in
-          {
-            hasModules = cfg ? modules;
-            hasSpecialArgs = cfg ? specialArgs;
-            inherit (cfg) system;
-          };
-        expected = {
-          hasModules = true;
-          hasSpecialArgs = true;
-          system = "x86_64-linux";
-        };
-      };
-      "specialArgs carries purr metadata" = {
-        expr =
-          let
-            special =
-              (mkFlake {
-                inputs = inputsBase;
-                src = fixturesDir;
-                systemsDir = "systems";
-                autoInject = false;
-              }).nixosConfigurations.myhost.specialArgs;
-          in
-          {
-            inherit (special) host;
-            namespace = special.namespace or null;
-            purrName = special.purr.meta.name;
-            archFormat = special.purr.meta.archFormat;
-          };
-        expected = {
+mkSuite {
+  discovery = {
+    "every conventional directory becomes an output" = assertAttrNames (flake { }) [
+      "darwinConfigurations"
+      "darwinModules"
+      "homeConfigurations"
+      "homeModules"
+      "lib"
+      "nixosConfigurations"
+      "nixosModules"
+      "overlays"
+      "packages"
+      "templates"
+    ];
+    "systems are built into the configuration of their format" = assertSubset (flake { }) {
+      nixosConfigurations.myhost = {
+        system = "x86_64-linux";
+        specialArgs = {
           host = "myhost";
           namespace = null;
-          purrName = "myhost";
-          archFormat = "x86_64-linux";
+          purr.meta = {
+            name = "myhost";
+            archFormat = "x86_64-linux";
+          };
         };
       };
-      "nonexistent systemsDir produces no nixosConfigurations key" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              systemsDir = "nonexistent";
-              autoInject = false;
-            };
-          in
-          result ? nixosConfigurations;
-        expected = false;
-      };
+      darwinConfigurations.macbook.system = "aarch64-darwin";
     };
-  };
-
-  # ---- homes discovery ----
-  homesOnly = {
-    tests = {
-      "discovers homes into homeConfigurations" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsWithHome;
-              src = fixturesDir;
-              homesDir = "homes";
-              autoInject = false;
-            };
-          in
-          builtins.attrNames (result.homeConfigurations or { });
-        expected = [
-          "alice@macbook"
-          "alice@myhost"
-        ];
-      };
-      "home config carries modules and extraSpecialArgs" = {
-        expr =
-          let
-            cfg =
-              (mkFlake {
-                inputs = inputsWithHome;
-                src = fixturesDir;
-                homesDir = "homes";
-                autoInject = false;
-              }).homeConfigurations."alice@myhost";
-          in
-          {
-            hasModules = cfg ? modules;
-            pkgsSystem = cfg.pkgs.system;
-            user = cfg.extraSpecialArgs.purr.meta.user;
-            host = cfg.extraSpecialArgs.purr.meta.host;
-          };
-        expected = {
-          hasModules = true;
-          pkgsSystem = "x86_64-linux";
+    "homes are built standalone, keyed by user@host" =
+      let
+        home = (flake { }).homeConfigurations;
+      in
+      assertEq
+        {
+          names = names home;
+          inherit (home."alice@myhost".pkgs) system;
+          inherit (home."alice@myhost".extraSpecialArgs.purr.meta) user host;
+        }
+        {
+          names = [
+            "alice@macbook"
+            "alice@myhost"
+          ];
+          system = "x86_64-linux";
           user = "alice";
           host = "myhost";
         };
-      };
-      "no home-manager input yields empty homeConfigurations" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              homesDir = "homes";
-              autoInject = false;
-            };
-          in
-          result.homeConfigurations or { };
-        expected = { };
-      };
-    };
-  };
-
-  # ---- systems + homes integration ----
-  systemsAndHomes = {
-    tests = {
-      "purr.homes metadata lists linked homes" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsWithHome;
-              src = fixturesDir;
-              systemsDir = "systems";
-              homesDir = "homes";
-              autoInject = false;
-            };
-          in
-          (result.nixosConfigurations.myhost.specialArgs.purr or { }).meta.homes;
-        expected = [
-          {
-            user = "alice";
-            host = "myhost";
-          }
-        ];
-      };
-      "home-manager bridge module wires linked users into system modules" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsWithHome;
-              src = fixturesDir;
-              systemsDir = "systems";
-              homesDir = "homes";
-              autoInject = false;
-            };
-            bridges = builtins.filter lib.isFunction result.nixosConfigurations.myhost.modules;
-            applied = builtins.map (
-              f:
-              f {
-                config = { };
-                lib = lib;
-              }
-            ) bridges;
-            bridge = builtins.head applied;
-          in
-          {
-            users = builtins.attrNames (bridge."home-manager".users or { });
-            importsHome = builtins.any (
-              m: builtins.isPath m && lib.hasSuffix "alice@myhost/default.nix" (toString m)
-            ) (bridge."home-manager".users.alice.imports or [ ]);
-          };
-        expected = {
+    "linked homes are bridged into their system" =
+      let
+        cfg = (flake { }).nixosConfigurations.myhost;
+      in
+      assertEq
+        {
+          meta = cfg.specialArgs.purr.meta.homes;
+          users = names cfg.config.home-manager.users;
+          last = lib.last cfg.config.home-manager.users.alice.imports;
+        }
+        {
+          meta = [
+            {
+              user = "alice";
+              host = "myhost";
+            }
+          ];
           users = [ "alice" ];
-          importsHome = true;
+          last = fixtures + "/homes/x86_64-linux/alice@myhost/default.nix";
         };
-      };
-      "linked homes are also built standalone" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsWithHome;
-              src = fixturesDir;
-              systemsDir = "systems";
-              homesDir = "homes";
-              autoInject = false;
-            };
-          in
-          result.homeConfigurations ? "alice@myhost";
-        expected = true;
-      };
-    };
+    "no home-manager input: no homeConfigurations, no bridge" =
+      let
+        result = flake { inputs = mkMockInputs { home-manager = null; }; };
+      in
+      assertEq
+        {
+          homes = result ? homeConfigurations;
+          linked = result.nixosConfigurations.myhost.specialArgs.purr.meta.homes;
+        }
+        {
+          homes = false;
+          linked = [ ];
+        };
+    "a missing directory discovers nothing" = assertFalse (
+      (flake { systemsDir = "nonexistent"; }) ? nixosConfigurations
+    );
+    "directory settings override the conventional names" =
+      assertEq
+        {
+          packages = names (flake { packagesDir = "packagesCross"; }).packages.x86_64-linux;
+          checks = names (flake { checksDir = "packages"; }).checks.x86_64-linux;
+        }
+        {
+          packages = [
+            "base"
+            "wrapper"
+          ];
+          checks = [
+            "extra-test"
+            "hello"
+            "plain"
+            "spread-test"
+          ];
+        };
+    "systems limits the per-system outputs" = assertEq (names
+      (flake { systems = [ "x86_64-linux" ]; }).packages
+    ) [ "x86_64-linux" ];
+    "by-name packages are only found with packagesByName" =
+      let
+        pkgs = byName: names (flake { packagesByName = byName; }).packages.x86_64-linux;
+      in
+      assertEq
+        {
+          off = lib.elem "cowsay" (pkgs false);
+          on = lib.elem "cowsay" (pkgs true);
+        }
+        {
+          off = false;
+          on = true;
+        };
   };
 
-  # ---- full pipeline ----
-  fullPipeline = {
-    tests = {
-      "exposes lib, systems, homes, and module outputs" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsAll;
-              src = fixturesDir;
-              namespace = "demo";
-              libDir = "lib";
-              modulesDir = "modules";
-              systemsDir = "systems";
-              homesDir = "homes";
-              bundleModules = true;
-              autoInject = false;
-            };
-          in
-          {
-            lib = result ? lib;
-            nixosConfigurations = result ? nixosConfigurations;
-            homeConfigurations = result ? homeConfigurations;
-            nixosModules = result ? nixosModules;
-            darwinModules = result ? darwinModules;
-            homeModules = result ? homeModules;
-          };
-        expected = {
-          lib = true;
-          nixosConfigurations = true;
-          homeConfigurations = true;
-          nixosModules = true;
-          darwinModules = true;
-          homeModules = true;
-        };
-      };
-      "namespace lib accessible via result.lib.demo" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsAll;
-              src = fixturesDir;
-              namespace = "demo";
-              libDir = "lib";
-              modulesDir = "modules";
-              systemsDir = "systems";
-              homesDir = "homes";
-              bundleModules = true;
-              autoInject = false;
-            };
-          in
-          {
-            helper = result.lib.demo.helpers.helperUtil or null;
-            util = result.lib.demo.utils.utilFunc or null;
-          };
-        expected = {
+  lib = {
+    "the namespace lib is exported, and handed to systems and homes" =
+      let
+        result = flake { namespace = "demo"; };
+      in
+      assertEq
+        {
+          helper = result.lib.demo.helpers.helperUtil;
+          util = result.lib.demo.utils.utilFunc;
+          system = result.nixosConfigurations.myhost.specialArgs.lib ? demo;
+          home = result.homeConfigurations."alice@myhost".extraSpecialArgs.lib ? demo;
+        }
+        {
           helper = "helper";
           util = "util";
+          system = true;
+          home = true;
         };
-      };
-      "system specialArgs carries namespaced lib" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsAll;
-              src = fixturesDir;
-              namespace = "demo";
-              libDir = "lib";
-              modulesDir = "modules";
-              systemsDir = "systems";
-              homesDir = "homes";
-              bundleModules = true;
-              autoInject = false;
-            };
-          in
-          (result.nixosConfigurations.myhost.specialArgs.lib or { }) ? "demo";
-        expected = true;
-      };
-      "home extraSpecialArgs carries merged lib" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsAll;
-              src = fixturesDir;
-              namespace = "demo";
-              libDir = "lib";
-              modulesDir = "modules";
-              systemsDir = "systems";
-              homesDir = "homes";
-              bundleModules = true;
-              autoInject = false;
-            };
-          in
-          (result.homeConfigurations."alice@myhost".extraSpecialArgs.lib or { }) ? "demo";
-        expected = true;
-      };
-    };
+    "flattenLib merges the leaf modules into the namespace" =
+      let
+        demo =
+          (flake {
+            namespace = "demo";
+            flattenLib = true;
+          }).lib.demo;
+      in
+      assertEq
+        {
+          inherit (demo) helperUtil utilFunc;
+          nested = demo ? helpers;
+        }
+        {
+          helperUtil = "helper";
+          utilFunc = "util";
+          nested = false;
+        };
   };
 
-  # ---- lib flattening ----
-  flattenLib = {
-    tests = {
-      "flattenLib false keeps nested lib module groups" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              namespace = "demo";
-              libDir = "lib";
-              flattenLib = false;
-              autoInject = false;
-            };
-          in
+  modules =
+    let
+      extra.config.services.extra = true;
+      defaultImports =
+        args: (flake ({ extraModules.nixos = [ extra ]; } // args)).nixosModules.default.imports;
+    in
+    {
+      "modules are exported per type, shared ones merged in" =
+        let
+          result = flake { };
+        in
+        assertEq
           {
-            helper = result.lib.demo.helpers.helperUtil or null;
-            util = result.lib.demo.utils.utilFunc or null;
-          };
-        expected = {
-          helper = "helper";
-          util = "util";
-        };
-      };
-      "flattenLib true merges leaf functions into lib root" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              namespace = "demo";
-              libDir = "lib";
-              flattenLib = true;
-              autoInject = false;
-            };
-          in
+            nixos = names result.nixosModules;
+            darwin = names result.darwinModules;
+            home = names result.homeModules;
+          }
           {
-            helper = result.lib.demo.helperUtil or null;
-            util = result.lib.demo.utilFunc or null;
-            nestedGone = result.lib.demo ? helpers;
+            nixos = [
+              "common"
+              "default"
+              "my-service"
+            ];
+            darwin = [
+              "common"
+              "default"
+            ];
+            home = [
+              "default"
+              "desktop"
+            ];
           };
-        expected = {
-          helper = "helper";
-          util = "util";
-          nestedGone = false;
-        };
-      };
-    };
-  };
-
-  # ---- module bundling ----
-  bundleModules = {
-    tests = {
-      "bundleModules true adds a default module importing authored modules" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              modulesDir = "modules";
+      "moduleTypes selects the directories behind each type" =
+        let
+          result = flake { moduleTypes.nixos = [ "home" ]; };
+        in
+        assertEq
+          {
+            desktop = result.nixosModules ? desktop;
+            common = result.nixosModules ? common;
+          }
+          {
+            desktop = true;
+            common = false;
+          };
+      "an empty project still exports the default bundles" = assertEq (names
+        (flake { src = emptyProject; }).nixosModules
+      ) [ "default" ];
+      "the default bundle imports extra modules only with bundleModules" =
+        assertEq
+          {
+            bundled = builtins.elem extra (defaultImports {
               bundleModules = true;
-              autoInject = false;
-            };
-            dflt = result.nixosModules.default or { };
-          in
-          {
-            hasDefault = result.nixosModules ? "default";
-            importCount = builtins.length (dflt.imports or [ ]);
-            keepsAuthored = (result.nixosModules ? "common") && (result.nixosModules ? "my-service");
-          };
-        expected = {
-          hasDefault = true;
-          importCount = 2;
-          keepsAuthored = true;
-        };
-      };
-      "bundleExtraModules false excludes extra modules from the bundle" = {
-        expr =
-          let
-            extraMod = {
-              config.services.extra = true;
-            };
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              modulesDir = "modules";
+            });
+            notBundled = builtins.elem extra (defaultImports {
+              bundleModules = false;
+            });
+            optedOut = builtins.elem extra (defaultImports {
               bundleModules = true;
               bundleExtraModules = false;
-              extraModules.nixos = [ extraMod ];
-              autoInject = false;
-            };
-          in
-          builtins.elem extraMod (result.nixosModules.default.imports or [ ]);
-        expected = false;
-      };
-      "bundleExtraModules true includes extra modules in the bundle" = {
-        expr =
-          let
-            extraMod = {
-              config.services.extra = true;
-            };
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              modulesDir = "modules";
-              bundleModules = true;
-              bundleExtraModules = true;
-              extraModules.nixos = [ extraMod ];
-              autoInject = false;
-            };
-          in
-          builtins.elem extraMod (result.nixosModules.default.imports or [ ]);
-        expected = true;
-      };
-      "bundleModules false keeps extra modules out of default imports" = {
-        expr =
-          let
-            extraMod = {
-              config.services.extra = true;
-            };
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              modulesDir = "modules";
+            });
+          }
+          {
+            bundled = true;
+            notBundled = false;
+            optedOut = false;
+          };
+      "extra modules reach the hosts directly, or through the bundle" =
+        let
+          hostModules =
+            args: (flake ({ extraModules.nixos = [ extra ]; } // args)).nixosConfigurations.myhost.modules;
+          bundled = hostModules { bundleModules = true; };
+        in
+        assertEq
+          {
+            direct = builtins.elem extra (hostModules {
               bundleModules = false;
-              bundleExtraModules = true;
-              extraModules.nixos = [ extraMod ];
-              autoInject = false;
-            };
-          in
-          builtins.elem extraMod (result.nixosModules.default.imports or [ ]);
-        expected = false;
-      };
-    };
-  };
-
-  # ---- custom module types ----
-  customModuleTypes = {
-    tests = {
-      "moduleTypes nixos list controls which module subdirs are discovered" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              modulesDir = "modules";
-              moduleTypes = {
-                nixos = [ "home" ];
-              };
-              autoInject = false;
-            };
-          in
+            });
+            bundledDirect = builtins.elem extra bundled;
+            viaBundle = builtins.elem extra (
+              lib.concatMap (m: m.imports or [ ]) (lib.filter builtins.isAttrs bundled)
+            );
+          }
           {
-            hasDesktop = result.nixosModules ? "desktop";
-            hasCommon = result.nixosModules ? "common";
+            direct = true;
+            bundledDirect = false;
+            viaBundle = true;
           };
-        expected = {
-          hasDesktop = true;
-          hasCommon = false;
+    };
+
+  outputShape = {
+    "an empty project exports only modules" = assertAttrNames (flake { src = emptyProject; }) [
+      "darwinModules"
+      "homeModules"
+      "nixosModules"
+    ];
+    "per-system outputs are omitted when empty" =
+      let
+        result = flake { src = emptyProject; };
+      in
+      assertEq (map (name: result ? ${name}) [
+        "apps"
+        "checks"
+        "devShells"
+        "formatter"
+        "legacyPackages"
+        "packages"
+      ]) (lib.replicate 6 false);
+    "formatter is absent without a formatter file" = assertFalse (
+      (flake { formatterDir = "nonexistent"; }) ? formatter
+    );
+    "formatter is the discovered file's result, per system" =
+      assertEq
+        (flake {
+          src = project;
+          formatterDir = "formatters";
+          packagesToPkgs = false;
+        }).formatter
+        {
+          x86_64-linux = "hello-drv-x86_64-linux";
+          aarch64-linux = "hello-drv-aarch64-linux";
+          aarch64-darwin = "hello-drv-aarch64-darwin";
         };
-      };
-    };
+    "images and hydraJobs are omitted when empty or disabled" =
+      assertEq
+        (map (name: (flake { src = emptyProject; }) ? ${name}) [
+          "images"
+          "hydraJobs"
+          "homeConfigurations"
+        ])
+        [
+          false
+          false
+          false
+        ];
+    "image-only hosts surface under images, not nixosConfigurations" =
+      let
+        result = flake { hostsMeta.myhost.images = [ "iso" ]; };
+      in
+      assertEq
+        {
+          images = names result.images.myhost;
+          deployed = result ? nixosConfigurations;
+        }
+        {
+          images = [ "iso" ];
+          deployed = false;
+        };
   };
 
-  # ---- custom systems ----
-  customSystems = {
-    tests = {
-      "only the listed systems appear in per-system outputs" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              systems = [ "x86_64-linux" ];
-              autoInject = false;
-            };
-          in
-          builtins.attrNames (result.packages or { });
-        expected = [ "x86_64-linux" ];
-      };
-    };
-  };
-
-  # ---- outputsBuilder ----
-  outputsBuilder = {
-    tests = {
-      "custom output produced per system and pivoted" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              autoInject = false;
-              outputsBuilder =
-                { system, ... }:
-                {
-                  specialOutput = "hello-${system}";
-                };
-            };
-          in
-          {
-            systems = builtins.attrNames (result.specialOutput or { });
-            x86 = result.specialOutput."x86_64-linux" or null;
+  hydraJobs = {
+    "disabled by default" = assertFalse ((flake { }) ? hydraJobs);
+    "enabled: job files, mirrored outputs and configurations" =
+      assertAttrNames (flake { hydraJobs.enable = true; }).hydraJobs
+        [
+          "build"
+          "darwinConfigurations"
+          "homeConfigurations"
+          "nixosConfigurations"
+          "packages"
+          "test"
+        ];
+    "enabled but empty it is an empty set" =
+      assertEq
+        (flake {
+          src = emptyProject;
+          hydraJobs.enable = true;
+        }).hydraJobs
+        { };
+    "`as` renames the output, `systems` restricts it" =
+      let
+        result = flake {
+          hydraJobs = {
+            enable = true;
+            as = "ci";
+            systems = [ "x86_64-linux" ];
           };
-        expected = {
+        };
+      in
+      assertEq
+        {
+          renamed = result ? ci && !(result ? hydraJobs);
+          systems = names result.ci.packages;
+          darwin = result.ci ? darwinConfigurations;
+        }
+        {
+          renamed = true;
+          systems = [ "x86_64-linux" ];
+          darwin = false;
+        };
+    "`include` picks the mirrored outputs, `extra` is merged on top" =
+      assertEq
+        (flake {
+          hydraJobs = {
+            enable = true;
+            include = [ "packages" ];
+            extra.packages.x86_64-linux.added = "added";
+          };
+        }).hydraJobs.packages.x86_64-linux.added
+        "added";
+    "`include` leaves out the other mirrored outputs" =
+      assertAttrNames
+        (flake {
+          hydraJobs = {
+            enable = true;
+            include = [ "packages" ];
+          };
+        }).hydraJobs
+        [
+          "build"
+          "packages"
+          "test"
+        ];
+  };
+
+  extraOverlays = {
+    "overlays reach the pkgs of outputsBuilder" =
+      assertEq
+        (probe {
+          extraOverlays = [ (_: prev: { fromExtra = "extra-${prev.hello}"; }) ];
+        } (pkgs: pkgs.fromExtra)).x86_64-linux
+        "extra-hello-drv-x86_64-linux";
+    "discovered overlays see the final pkgs" =
+      assertEq (probe { packagesToPkgs = false; } (pkgs: pkgs.custom)).x86_64-linux
+        "hello-drv-x86_64-linux";
+    "discovered packages are registered in pkgs unless packagesToPkgs is off" =
+      assertEq
+        {
+          on = (probe { } (pkgs: pkgs.hello.type)).x86_64-linux;
+          off = (probe { packagesToPkgs = false; } (pkgs: pkgs.hello)).x86_64-linux;
+        }
+        {
+          on = "regular";
+          off = "hello-drv-x86_64-linux";
+        };
+    "hosts get the same overlays" =
+      let
+        overlays =
+          args:
+          builtins.length
+            (flake ({ extraOverlays = [ (_: _: { }) ]; } // args))
+            .nixosConfigurations.myhost.config.nixpkgs.overlays;
+      in
+      assertEq
+        {
+          # discovered (2) + extra (1) + packages (1)
+          all = overlays { };
+          withoutPackages = overlays { packagesToPkgs = false; };
+        }
+        {
+          all = 4;
+          withoutPackages = 3;
+        };
+    "nixpkgsConfig reaches pkgs and hosts" =
+      assertEq
+        {
+          pkgs = (probe { nixpkgsConfig.allowUnfree = true; } (pkgs: pkgs.config)).x86_64-linux;
+          host =
+            (flake { nixpkgsConfig.allowUnfree = true; }).nixosConfigurations.myhost.config.nixpkgs.config;
+        }
+        {
+          pkgs.allowUnfree = true;
+          host.allowUnfree = true;
+        };
+  };
+
+  hostsMeta = {
+    "hosts.<name>.meta and hostsMeta merge, hostsMeta winning" =
+      assertSubset
+        (flake {
+          hosts.myhost.meta = {
+            tier = "a";
+            region = "eu";
+          };
+          hostsMeta.myhost.tier = "b";
+        }).nixosConfigurations.myhost.specialArgs.purr.meta
+        {
+          tier = "b";
+          region = "eu";
+        };
+    "hostsMeta reaches the registry of every host" =
+      assertEq
+        (flake {
+          hostsMeta.myhost.tier = "gold";
+        }).nixosConfigurations.myhost.specialArgs.purr.systemMetas.myhost.tier
+        "gold";
+    "hostsMeta can select another input for a host" =
+      assertEq
+        (flake {
+          inputs = mkMockInputs {
+            eval = true;
+            nixpkgs-unstable = mkMockNixpkgs {
+              eval = true;
+              marker = "unstable";
+            };
+          };
+          hostsMeta.myhost.roles.nixpkgs = "nixpkgs-unstable";
+        }).nixosConfigurations.myhost.nixpkgsMarker
+        "unstable";
+  };
+
+  outputsBuilder = {
+    "outputs are produced per system and pivoted" =
+      let
+        result = flake { outputsBuilder = { system, ... }: { special = "hello-${system}"; }; };
+      in
+      assertEq
+        {
+          systems = names result.special;
+          x86 = result.special.x86_64-linux;
+        }
+        {
           systems = [
             "aarch64-darwin"
             "aarch64-linux"
@@ -629,303 +520,142 @@ in
           ];
           x86 = "hello-x86_64-linux";
         };
+    "gets pkgs, system, inputs, lib, namespace and extraArgs" =
+      let
+        args =
+          (flake {
+            namespace = "ns";
+            extraArgs.custom = "kept";
+            outputsBuilder = args: {
+              seen = {
+                inherit (args) system namespace custom;
+                pkgsSystem = args.pkgs.system;
+                inputs = names args.inputs;
+                hasLib = args.lib ? attrNames;
+              };
+            };
+          }).seen.x86_64-linux;
+      in
+      assertEq args {
+        system = "x86_64-linux";
+        namespace = "ns";
+        custom = "kept";
+        pkgsSystem = "x86_64-linux";
+        inputs = [
+          "home-manager"
+          "nix-darwin"
+          "nixpkgs"
+        ];
+        hasLib = true;
       };
-    };
+    "adds to the discovered outputs" =
+      assertEq
+        (names
+          (flake {
+            outputsBuilder = _: {
+              packages.added = "added";
+              devShells.default = "shell";
+            };
+          }).packages.x86_64-linux
+        )
+        [
+          "added"
+          "extra-test"
+          "hello"
+          "plain"
+          "spread-test"
+        ];
+    "outputs the project does not discover are still emitted" =
+      assertEq (flake { outputsBuilder = _: { devShells.default = "shell"; }; }).devShells.x86_64-linux
+        {
+          default = "shell";
+        };
+    "attrsets merge deeply with the builder winning" =
+      assertSubset
+        (flake {
+          outputsBuilder = _: {
+            packages.extra-test.added = true;
+            packages.plain.plain = false;
+          };
+        }).packages.x86_64-linux
+        {
+          extra-test = {
+            myCustom = null;
+            added = true;
+          };
+          plain.plain = false;
+        };
+    "a derivation replaces the discovered value whole" =
+      assertEq
+        (flake { outputsBuilder = _: { packages.extra-test = drv "custom"; }; })
+        .packages.x86_64-linux.extra-test
+        (drv "custom");
+    "a non-attrset replaces the discovered value" =
+      assertEq
+        (flake { outputsBuilder = _: { packages.plain = "replaced"; }; }).packages.x86_64-linux.plain
+        "replaced";
+    "the builder's formatter takes over" =
+      assertEq (flake { outputsBuilder = _: { formatter = drv "fmt"; }; }).formatter.x86_64-linux
+        (drv "fmt");
   };
 
-  # ---- by-name packages ----
-  packagesByName = {
-    tests = {
-      "packagesByName false discovers regular packages only" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              packagesByName = false;
-              autoInject = false;
-            };
-            pkgs = result.packages."x86_64-linux" or { };
-          in
-          {
-            hasHello = pkgs ? "hello";
-            hasCowsay = pkgs ? "cowsay";
-          };
-        expected = {
-          hasHello = true;
-          hasCowsay = false;
-        };
-      };
-      "packagesByName true also discovers by-name packages" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              packagesByName = true;
-              autoInject = false;
-            };
-            pkgs = result.packages."x86_64-linux" or { };
-          in
-          {
-            hasHello = pkgs ? "hello";
-            hasCowsay = pkgs ? "cowsay";
-          };
-        expected = {
-          hasHello = true;
-          hasCowsay = true;
-        };
-      };
-    };
-  };
-
-  # ---- extraArgs ----
   extraArgs = {
-    tests = {
-      "extraArgs flows to outputsBuilder" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              autoInject = false;
-              extraArgs = {
-                myConstructor = "builder-value";
-              };
-              outputsBuilder =
-                { myConstructor, ... }:
-                {
-                  gotConstructor = myConstructor;
-                };
-            };
-          in
-          result.gotConstructor."x86_64-linux" or null;
-        expected = "builder-value";
-      };
-      "extraArgs flows to system specialArgs" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              systemsDir = "systems";
-              autoInject = false;
-              extraArgs = {
-                myCustom = "system-value";
-              };
-            };
-          in
-          result.nixosConfigurations.myhost.specialArgs.myCustom or null;
-        expected = "system-value";
-      };
-      "extraArgs flows to home extraSpecialArgs" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsWithHome;
-              src = fixturesDir;
-              homesDir = "homes";
-              autoInject = false;
-              extraArgs = {
-                myHomeCustom = "home-value";
-              };
-            };
-          in
-          result.homeConfigurations."alice@myhost".extraSpecialArgs.myHomeCustom or null;
-        expected = "home-value";
-      };
-      "extraArgs flows to packages" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              autoInject = false;
-              extraArgs = {
-                myCustom = "pkg-value";
-              };
-            };
-          in
-          (result.packages."x86_64-linux".extra-test or { }).myCustom or null;
-        expected = "pkg-value";
-      };
-      "extraArgs does not override purr keys" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              systemsDir = "systems";
-              namespace = "my-ns";
-              autoInject = false;
-              extraArgs = {
-                namespace = "evil-ns";
-              };
-            };
-          in
-          result.nixosConfigurations.myhost.specialArgs.namespace;
-        expected = "my-ns";
-      };
-    };
+    "extraArgs reach systems, homes and packages" =
+      let
+        result = flake { extraArgs.custom = "kept"; };
+      in
+      assertEq
+        {
+          system = result.nixosConfigurations.myhost.specialArgs.custom;
+          home = result.homeConfigurations."alice@myhost".extraSpecialArgs.custom;
+        }
+        {
+          system = "kept";
+          home = "kept";
+        };
+    "extraArgs reach packages that ask for them" =
+      assertEq (flake { extraArgs.myCustom = "pkg-value"; }).packages.x86_64-linux.extra-test.myCustom
+        "pkg-value";
+    "extraArgs cannot override purr's keys" =
+      assertEq
+        (flake {
+          namespace = "my-ns";
+          extraArgs.namespace = "evil-ns";
+        }).nixosConfigurations.myhost.specialArgs.namespace
+        "my-ns";
   };
 
-  # ---- inputsFor (effective inputs) ----
-  inputsFor = {
-    tests = {
-      "inputsFor replaces the nixpkgs used to build perSystem pkgs" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsWithUnstable;
-              src = fixturesDir;
-              autoInject = false;
-              inputsFor =
-                { inputs, ... }:
-                {
-                  nixpkgs = inputs.nixpkgs-unstable;
-                };
-              outputsBuilder =
-                { pkgs, ... }:
-                {
-                  marker = pkgs.hello;
-                };
-            };
-          in
-          result.marker."x86_64-linux" or null;
-        expected = "hello-unstable-x86_64-linux";
-      };
-      "inputsFor may be a plain attrset" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsWithUnstable;
-              src = fixturesDir;
-              autoInject = false;
-              inputsFor = {
-                nixpkgs = nixpkgsUnstableInput;
-              };
-              outputsBuilder =
-                { pkgs, ... }:
-                {
-                  marker = pkgs.hello;
-                };
-            };
-          in
-          result.marker."x86_64-linux" or null;
-        expected = "hello-unstable-x86_64-linux";
-      };
-      "modules still receive the raw flake inputs, not the effective ones" = {
-        expr =
-          let
-            result = mkFlake {
+  inputsFor =
+    let
+      pkgsGit = args: (probe ({ inputs = inputsWithUnstable; } // args) (pkgs: pkgs.git)).x86_64-linux;
+    in
+    {
+      "the default is the identity" = assertEq (pkgsGit { }) "git-x86_64-linux";
+      "a function replaces the nixpkgs behind pkgs" = assertEq (pkgsGit {
+        inputsFor = { inputs, ... }: { nixpkgs = inputs.nixpkgs-unstable; };
+      }) "git-unstable-x86_64-linux";
+      "a plain attrset works too" = assertEq (pkgsGit {
+        inputsFor.nixpkgs = unstable;
+      }) "git-unstable-x86_64-linux";
+      "modules still receive the raw inputs" =
+        let
+          pkg =
+            (flake {
               inputs = inputsWithUnstable // {
                 rawMarker = "raw";
               };
-              src = fixturesDir;
               packagesDir = "inputs-probe-packages";
-              autoInject = false;
               inputsFor =
                 { inputs, ... }:
                 {
                   nixpkgs = inputs.nixpkgs-unstable;
                   effOnly = true;
                 };
-            };
-            pkg = result.packages."x86_64-linux"."inputs-probe" or { };
-          in
-          {
-            rawMarker = pkg.rawMarker or null;
-            seesEffectiveOnly = pkg.seesEffectiveOnly or null;
-          };
-        expected = {
+            }).packages.x86_64-linux.inputs-probe;
+        in
+        assertSubset pkg {
           rawMarker = "raw";
           seesEffectiveOnly = false;
         };
-      };
-      "default inputsFor is the identity transform" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsWithUnstable;
-              src = fixturesDir;
-              autoInject = false;
-              outputsBuilder =
-                { pkgs, ... }:
-                {
-                  marker = pkgs.hello;
-                };
-            };
-          in
-          result.marker."x86_64-linux" or null;
-        expected = "hello-drv-x86_64-linux";
-      };
     };
-  };
-
-  # ---- directory overrides ----
-  dirOverrides = {
-    tests = {
-      "packagesDir override changes what packages discovers" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              packagesDir = "modules";
-              autoInject = false;
-            };
-            pkgs = result.packages."x86_64-linux" or { };
-          in
-          {
-            hasNixos = pkgs ? "nixos";
-            hasHello = pkgs ? "hello";
-          };
-        expected = {
-          hasNixos = true;
-          hasHello = false;
-        };
-      };
-      "checksDir override changes what checks discovers" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = fixturesDir;
-              checksDir = "packages";
-              autoInject = false;
-            };
-          in
-          result.checks."x86_64-linux" ? "hello";
-        expected = true;
-      };
-    };
-  };
-
-  # ---- empty project ----
-  noDirs = {
-    tests = {
-      "empty project still produces module outputs" = {
-        expr =
-          let
-            result = mkFlake {
-              inputs = inputsBase;
-              src = ../unit;
-              autoInject = false;
-            };
-          in
-          {
-            hasNixosModules = result ? nixosModules;
-            hasDarwinModules = result ? darwinModules;
-            hasHomeModules = result ? homeModules;
-            hasSystems = result ? nixosConfigurations;
-          };
-        expected = {
-          hasNixosModules = true;
-          hasDarwinModules = true;
-          hasHomeModules = true;
-          hasSystems = false;
-        };
-      };
-    };
-  };
 }

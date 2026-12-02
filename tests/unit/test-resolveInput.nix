@@ -1,109 +1,70 @@
-# Unit tests for lib/resolveInput.nix: effective-input role resolution.
 { lib }:
 let
-  inherit (import ../../lib/resolveInput.nix) defaultHomeManager defaultNixDarwin resolveRole;
+  h = import ../helpers.nix { inherit lib; };
+  inherit (h) assertEq assertThrows mkSuite;
+  inherit (h.purr) defaultHomeManager defaultNixDarwin resolveRole;
 in
-{
+mkSuite {
   resolveRole = {
-    tests = {
-      "returns the effective input for a present key" = {
-        expr = resolveRole {
-          effectiveInputs = {
-            nixpkgs = "np";
-            other = "x";
-          };
-          key = "nixpkgs";
-          context = "host 'server'";
-        };
-        expected = "np";
+    "returns the effective input for a present key" = assertEq (resolveRole {
+      effectiveInputs = {
+        nixpkgs = "np";
+        other = "x";
       };
-      "returns the effective input for an arbitrary key" = {
-        expr = resolveRole {
-          effectiveInputs.nixpkgs-unstable = "npu";
-          key = "nixpkgs-unstable";
-          context = "host 'server'";
-        };
-        expected = "npu";
-      };
-      "throws when the key is missing from effective inputs" = {
-        expr =
-          (builtins.tryEval (resolveRole {
-            effectiveInputs = {
-              nixpkgs = "np";
-            };
-            key = "nixpkgs-unstable";
-            context = "host 'server'";
-          })).success;
-        expected = false;
-      };
-      "throws when the key is not a string" = {
-        expr =
-          let
-            result = builtins.tryEval (resolveRole {
-              effectiveInputs = {
-                nixpkgs = "np";
-              };
-              key = [ "nixpkgs" ];
-              context = "host 'server'";
-            });
-          in
-          result.success;
-        expected = false;
-      };
-      "a missing key with string default still resolves" = {
-        expr = resolveRole {
-          effectiveInputs.nixpkgs = "np";
-          key = "nixpkgs";
-          context = "host 'server'";
-        };
-        expected = "np";
-      };
-    };
+      key = "nixpkgs";
+      context = "host 'server'";
+    }) "np";
+
+    "resolves an arbitrary key name" = assertEq (resolveRole {
+      effectiveInputs.nixpkgs-unstable = "npu";
+      key = "nixpkgs-unstable";
+      context = "host 'server'";
+    }) "npu";
+
+    "throws when key is absent from effectiveInputs" = assertThrows (resolveRole {
+      effectiveInputs.nixpkgs = "np";
+      key = "nixpkgs-unstable";
+      context = "host 'server'";
+    });
+
+    "throws when key is not a string" = assertThrows (resolveRole {
+      effectiveInputs.nixpkgs = "np";
+      key = [ "nixpkgs" ];
+      context = "host 'server'";
+    });
+
+    "throws when key is null" = assertThrows (resolveRole {
+      effectiveInputs.nixpkgs = "np";
+      key = null;
+      context = "host 'server'";
+    });
   };
 
   defaultHomeManager = {
-    tests = {
-      "prefers home-manager" = {
-        expr = defaultHomeManager {
-          home-manager = { };
-        };
-        expected = "home-manager";
-      };
-      "falls back to homeManager" = {
-        expr = defaultHomeManager {
-          homeManager = { };
-        };
-        expected = "homeManager";
-      };
-      "returns null when neither is present" = {
-        expr = defaultHomeManager {
-          nixpkgs = { };
-        };
-        expected = null;
-      };
-    };
+    "returns home-manager when present" = assertEq (defaultHomeManager {
+      home-manager = { };
+    }) "home-manager";
+
+    "prefers home-manager over homeManager" = assertEq (defaultHomeManager {
+      home-manager = { };
+      homeManager = { };
+    }) "home-manager";
+
+    "falls back to homeManager" = assertEq (defaultHomeManager { homeManager = { }; }) "homeManager";
+
+    "returns null when neither is present" = assertEq (defaultHomeManager { nixpkgs = { }; }) null;
   };
 
   defaultNixDarwin = {
-    tests = {
-      "prefers nix-darwin" = {
-        expr = defaultNixDarwin {
-          nix-darwin = { };
-        };
-        expected = "nix-darwin";
-      };
-      "falls back to darwin" = {
-        expr = defaultNixDarwin {
-          darwin = { };
-        };
-        expected = "darwin";
-      };
-      "returns null when neither is present" = {
-        expr = defaultNixDarwin {
-          nixpkgs = { };
-        };
-        expected = null;
-      };
-    };
+    "returns nix-darwin when present" = assertEq (defaultNixDarwin { nix-darwin = { }; }) "nix-darwin";
+
+    "prefers nix-darwin over darwin" = assertEq (defaultNixDarwin {
+      nix-darwin = { };
+      darwin = { };
+    }) "nix-darwin";
+
+    "falls back to darwin" = assertEq (defaultNixDarwin { darwin = { }; }) "darwin";
+
+    "returns null when neither is present" = assertEq (defaultNixDarwin { nixpkgs = { }; }) null;
   };
 }

@@ -1,618 +1,390 @@
-# Unit tests for lib/modules.nix: module discovery, merging, and collection.
 { lib }:
 let
-  inherit (lib)
-    attrNames
-    elem
-    hasSuffix
-    length
-    sort
+  h = import ../helpers.nix { inherit lib; };
+  inherit (h)
+    assertAttrNames
+    assertEq
+    assertNoAttr
+    assertTrue
+    mkSuite
     ;
-
-  fs = import ../../lib/fs.nix;
-  mods = import ../../lib/modules.nix {
-    inherit fs lib;
-  };
-
-  inherit (mods)
+  inherit (h.purr)
     collectModules
     discoverHomes
     discoverModules
+    discoverScopedDirs
     discoverSystems
     findModules
     findModulesByName
     findModulesFlat
     findModulesLib
     loadModules
-    mergeModuleTree
-    readDirModules
     validateByName
     ;
 
-  fixturesDir = ../fixtures;
-  modulesFixtures = fixturesDir + "/modules";
-  systemsFixtures = fixturesDir + "/systems";
-  homesFixtures = fixturesDir + "/homes";
-  libFixtures = fixturesDir + "/lib";
-  packagesFixtures = fixturesDir + "/packages";
+  fixtures = ../fixtures;
+  modulesDir = fixtures + "/modules";
+  mkModules = fs: import ../../lib/modules.nix { inherit fs lib; };
 in
-{
-  # ---- readDirModules ----
-  readDirModules = {
-    tests = {
-      "returns nested tree with _module path keys" = {
-        expr =
-          let
-            result = readDirModules (modulesFixtures + "/nixos");
-            mod = result."my-service";
-          in
-          builtins.isAttrs mod && hasSuffix "default.nix" (toString mod._module);
-        expected = true;
-      };
-      "subdirectories become nested attrsets with _module" = {
-        expr =
-          let
-            result = readDirModules (modulesFixtures + "/nixos");
-            mod = result."my-service";
-          in
-          builtins.isAttrs mod && hasSuffix "default.nix" (toString mod._module);
-        expected = true;
-      };
-      "dir without default.nix returns only subdirectories" = {
-        expr =
-          let
-            result = readDirModules modulesFixtures;
-          in
-          (result ? _module) == false && (builtins.isAttrs result.home) && (result ? nixos);
-        expected = true;
-      };
-    };
-  };
+mkSuite {
+  findModules = {
+    "maps each immediate subdir to its default.nix path list" =
+      assertEq (findModules modulesDir "nixos")
+        {
+          common = [ (modulesDir + "/nixos/common/default.nix") ];
+          my-service = [ (modulesDir + "/nixos/my-service/default.nix") ];
+        };
 
-  # ---- mergeModuleTree ----
-  mergeModuleTree = {
-    tests = {
-      "merges _module paths into imports list" = {
-        expr =
-          let
-            lhs = {
-              common._module = /a/common/default.nix;
-            };
-            rhs = {
-              common._module = /b/common/default.nix;
-            };
-            result = mergeModuleTree lhs rhs;
-          in
-          result.common._module.imports;
-        expected = [
-          /a/common/default.nix
-          /b/common/default.nix
-        ];
-      };
-      "deep merges nested attrsets" = {
-        expr =
-          let
-            result =
-              mergeModuleTree
+    "aggregates nested default.nix files under their top-level subdir" =
+      assertEq (findModules fixtures "hydraJobs")
+        {
+          build = [
+            (fixtures + "/hydraJobs/build/goodbye/default.nix")
+            (fixtures + "/hydraJobs/build/hello/default.nix")
+          ];
+          nope = [ (fixtures + "/hydraJobs/nope/nulljob/default.nix") ];
+          test = [ (fixtures + "/hydraJobs/test/unit/default.nix") ];
+        };
+
+    "preserves pre-order and omits subdirs without any default.nix" =
+      let
+        mock = mkModules {
+          listSubdirs = _: [
+            "empty"
+            "net"
+          ];
+          getDefaultNixFiles =
+            dir:
+            if lib.hasSuffix "/empty" (toString dir) then
+              [ ]
+            else
+              [
                 {
-                  a.b.c = 1;
+                  path = /proj/modules/nixos/net/default.nix;
+                  relPath = /proj/modules/nixos/net;
                 }
                 {
-                  a.b.d = 2;
-                };
-          in
-          result.a.b;
-        expected = {
-          c = 1;
-          d = 2;
+                  path = /proj/modules/nixos/net/vpn/default.nix;
+                  relPath = /proj/modules/nixos/net/vpn;
+                }
+              ];
         };
+      in
+      assertEq (mock.findModules /proj/modules "nixos") {
+        net = [
+          /proj/modules/nixos/net/default.nix
+          /proj/modules/nixos/net/vpn/default.nix
+        ];
       };
-      "rhs value wins when both are leaves" = {
-        expr =
-          mergeModuleTree
+
+    "ignores non-default.nix regular files" = assertEq (findModules fixtures "templates") {
+      plain = [ (fixtures + "/templates/plain/default.nix") ];
+    };
+
+    "returns {} for missing type dir" = assertEq (findModules modulesDir "nonexistent") { };
+  };
+
+  discoverModules = {
+    "merges modules across moduleTypes in order" =
+      assertEq
+        (discoverModules modulesDir {
+          nixos = [
+            "nixos"
+            "shared"
+          ];
+        })
+        {
+          nixos = {
+            common = [
+              (modulesDir + "/nixos/common/default.nix")
+              (modulesDir + "/shared/common/default.nix")
+            ];
+            my-service = [ (modulesDir + "/nixos/my-service/default.nix") ];
+          };
+        };
+
+    "reversing moduleTypes reverses overlapping path order" =
+      assertEq
+        (discoverModules modulesDir {
+          nixos = [
+            "shared"
+            "nixos"
+          ];
+        }).nixos.common
+        [
+          (modulesDir + "/shared/common/default.nix")
+          (modulesDir + "/nixos/common/default.nix")
+        ];
+
+    "deduplicates paths when a subdir is listed more than once" =
+      assertEq
+        (discoverModules modulesDir {
+          nixos = [
+            "nixos"
+            "nixos"
+          ];
+        }).nixos."my-service"
+        [ (modulesDir + "/nixos/my-service/default.nix") ];
+
+    "discovers multiple output kinds in one call" =
+      assertEq
+        (discoverModules modulesDir {
+          nixos = [ "nixos" ];
+          home = [ "home" ];
+        })
+        {
+          nixos = {
+            common = [ (modulesDir + "/nixos/common/default.nix") ];
+            my-service = [ (modulesDir + "/nixos/my-service/default.nix") ];
+          };
+          home.desktop = [ (modulesDir + "/home/desktop/default.nix") ];
+        };
+
+    "returns {} for a missing type dir" =
+      assertEq (discoverModules modulesDir { nixos = [ "nonexistent" ]; }).nixos
+        { };
+
+    "returns {} for empty moduleTypes" = assertEq (discoverModules modulesDir { }) { };
+  };
+
+  findModulesLib = {
+    "discovers nested lib submodules" = assertEq (findModulesLib fixtures "lib") {
+      helpers = fixtures + "/lib/helpers/default.nix";
+      utils = fixtures + "/lib/utils/default.nix";
+    };
+
+    "excludes the root default.nix" = assertNoAttr "" (findModulesLib fixtures "lib");
+
+    "recursively merges sibling nested lib dirs" =
+      let
+        mock = mkModules {
+          listSubdirs = _: [ ];
+          getDefaultNixFiles = _: [
             {
-              a = 1;
+              path = /proj/lib/default.nix;
+              relPath = /proj/lib;
             }
             {
-              a = 2;
-            };
-        expected = {
-          a = 2;
+              path = /proj/lib/strings/lower/default.nix;
+              relPath = /proj/lib/strings/lower;
+            }
+            {
+              path = /proj/lib/strings/upper/default.nix;
+              relPath = /proj/lib/strings/upper;
+            }
+          ];
+        };
+      in
+      assertEq (mock.findModulesLib /proj "lib") {
+        strings = {
+          lower = /proj/lib/strings/lower/default.nix;
+          upper = /proj/lib/strings/upper/default.nix;
         };
       };
-      "wraps rhs leaf under lhs attrs as an import" = {
-        expr =
-          let
-            result =
-              mergeModuleTree
-                {
-                  a = {
-                    x = 1;
-                  };
-                }
-                {
-                  a = 2;
-                };
-          in
-          result.a._module.imports;
-        expected = [ 2 ];
-      };
-      "wraps lhs leaf under rhs attrs as an import" = {
-        expr =
-          let
-            result =
-              mergeModuleTree
-                {
-                  a = 1;
-                }
-                {
-                  a = {
-                    x = 2;
-                  };
-                };
-          in
-          result.a._module.imports;
-        expected = [ 1 ];
-      };
-      "lhs-only and rhs-only keys are preserved" = {
-        expr =
-          let
-            result =
-              mergeModuleTree
-                {
-                  onlyLhs = 1;
-                }
-                {
-                  onlyRhs = 2;
-                };
-          in
-          attrNames result;
-        expected = [
-          "onlyLhs"
-          "onlyRhs"
+
+    "preserves sibling nested dirs on real fixture tree" =
+      assertAttrNames (findModulesLib fixtures "hydraJobs").build
+        [
+          "goodbye"
+          "hello"
         ];
-      };
-    };
+
+    "returns {} for missing dir" = assertEq (findModulesLib (fixtures + "/nonexistent") "") { };
   };
 
-  # ---- findModules ----
-  findModules = {
-    tests = {
-      "returns module tree with _module keys" = {
-        expr =
-          let
-            result = findModules modulesFixtures "nixos";
-            mod = result."my-service";
-          in
-          builtins.isAttrs mod && (mod ? _module);
-        expected = true;
-      };
-      "returns {} for a nonexistent type dir" = {
-        expr = findModules modulesFixtures "nonexistent";
-        expected = { };
-      };
-      "_module value is the default.nix path" = {
-        expr =
-          let
-            result = findModules modulesFixtures "nixos";
-            mod = result."my-service";
-          in
-          hasSuffix "default.nix" (toString mod._module);
-        expected = true;
-      };
-      "discovers purr's own modules/user directory" = {
-        expr =
-          let
-            result = findModules ../../modules "user";
-          in
-          result ? _module;
-        expected = true;
-      };
-      "non-default.nix regular files are ignored" = {
-        expr =
-          let
-            result = findModules modulesFixtures "home";
-          in
-          attrNames result;
-        expected = [ "desktop" ];
-      };
-    };
-  };
-
-  # ---- findModulesFlat ----
   findModulesFlat = {
-    tests = {
-      "returns flat map of immediate modules" = {
-        expr = attrNames (findModulesFlat modulesFixtures "nixos");
-        expected = [
-          "common"
-          "my-service"
-        ];
-      };
-      "values are paths ending with default.nix" = {
-        expr = hasSuffix "default.nix" (toString (findModulesFlat modulesFixtures "nixos")."my-service");
-        expected = true;
-      };
-      "finds home modules" = {
-        expr = attrNames (findModulesFlat modulesFixtures "home");
-        expected = [ "desktop" ];
-      };
-      "skips subdirs without default.nix" = {
-        expr = findModulesFlat modulesFixtures "shared";
-        expected = {
-          common = modulesFixtures + "/shared/common/default.nix";
+    "maps immediate subdirs with default.nix to their path" =
+      assertEq (findModulesFlat modulesDir "nixos")
+        {
+          common = modulesDir + "/nixos/common/default.nix";
+          my-service = modulesDir + "/nixos/my-service/default.nix";
         };
-      };
-      "returns {} for nonexistent dir" = {
-        expr = findModulesFlat modulesFixtures "nonexistent";
-        expected = { };
-      };
-    };
+
+    "skips subdirs without an immediate default.nix" =
+      assertEq (findModulesFlat fixtures "hydraJobs")
+        { };
+
+    "returns {} for missing dir" = assertEq (findModulesFlat modulesDir "nonexistent") { };
   };
 
-  # ---- findModulesLib ----
-  findModulesLib = {
-    tests = {
-      "returns nested tree of lib file paths" = {
-        expr =
-          let
-            result = findModulesLib libFixtures "";
-          in
-          result.helpers != null && builtins.isPath result.helpers;
-        expected = true;
-      };
-      "excludes the root default.nix (imported separately)" = {
-        expr = findModulesLib fixturesDir "lib" ? "";
-        expected = false;
-      };
-      "discovers all lib submodule default.nix files" = {
-        expr = attrNames (findModulesLib fixturesDir "lib");
-        expected = [
-          "helpers"
-          "utils"
-        ];
-      };
-      "returns {} for nonexistent dir" = {
-        expr = findModulesLib (fixturesDir + "/nonexistent") "";
-        expected = { };
-      };
-    };
-  };
-
-  # ---- findModulesByName ----
   findModulesByName = {
-    tests = {
-      "discovers by-name package modules" = {
-        expr = sort (a: b: a < b) (attrNames (findModulesByName fixturesDir "packages"));
-        expected = [
-          "badshard"
-          "cowsay"
-        ];
-      };
-      "module value is the package.nix path" = {
-        expr = hasSuffix "package.nix" (toString (findModulesByName fixturesDir "packages").cowsay);
-        expected = true;
-      };
-      "returns {} when by-name dir doesn't exist" = {
-        expr = findModulesByName fixturesDir "nonexistent";
-        expected = { };
-      };
-      "returns {} when type dir has no by-name" = {
-        expr = findModulesByName fixturesDir "modules";
-        expected = { };
-      };
-    };
-  };
-
-  # ---- validateByName ----
-  validateByName = {
-    tests = {
-      "returns empty list for a valid by-name directory" = {
-        expr = validateByName fixturesDir "modules";
-        expected = [ ];
-      };
-      "reports shard mismatch" = {
-        expr =
-          let
-            errors = validateByName fixturesDir "packages";
-            mismatches = builtins.filter (e: builtins.match ".*shard mismatch.*" e.error != null) errors;
-          in
-          builtins.length mismatches;
-        expected = 1;
-      };
-      "reports missing package.nix" = {
-        expr =
-          let
-            errors = validateByName fixturesDir "packages";
-            missing = builtins.filter (e: builtins.match ".*missing package.nix.*" e.error != null) errors;
-          in
-          builtins.length missing;
-        expected = 1;
-      };
-      "error records carry name and shard" = {
-        expr =
-          let
-            errors = validateByName fixturesDir "packages";
-            mismatch = builtins.head (
-              builtins.filter (e: builtins.match ".*shard mismatch.*" e.error != null) errors
-            );
-          in
-          {
-            inherit (mismatch) name shard;
-          };
-        expected = {
-          name = "badshard";
-          shard = "xx";
+    "discovers shard/name/package.nix entries and skips dirs without package.nix" =
+      assertEq (findModulesByName fixtures "packages")
+        {
+          badshard = fixtures + "/packages/by-name/xx/badshard/package.nix";
+          cowsay = fixtures + "/packages/by-name/co/cowsay/package.nix";
         };
-      };
-      "returns empty when by-name dir does not exist" = {
-        expr = validateByName fixturesDir "nonexistent";
-        expected = [ ];
-      };
-    };
+
+    "returns {} when type dir has no by-name subdir" =
+      assertEq (findModulesByName fixtures "modules")
+        { };
+
+    "returns {} when type dir does not exist" = assertEq (findModulesByName fixtures "nonexistent") { };
   };
 
-  # ---- discoverModules ----
-  discoverModules = {
-    tests = {
-      "discovers modules across multiple type directories" = {
-        expr =
-          attrNames
-            (discoverModules modulesFixtures {
-              nixos = [
-                "nixos"
-                "shared"
-              ];
-            }).nixos;
-        expected = [
-          "common"
-          "my-service"
+  validateByName = {
+    "reports shard mismatch and missing package.nix while ignoring valid entries" =
+      let
+        errors = validateByName fixtures "packages";
+      in
+      assertEq
+        (map (e: {
+          inherit (e) name shard;
+          kind =
+            if builtins.match ".*shard mismatch.*" e.error != null then
+              "shard"
+            else if builtins.match ".*missing package.nix.*" e.error != null then
+              "missing"
+            else
+              "other";
+        }) errors)
+        [
+          {
+            name = "nopkg";
+            shard = "no";
+            kind = "missing";
+          }
+          {
+            name = "badshard";
+            shard = "xx";
+            kind = "shard";
+          }
         ];
-      };
-      "merges overlapping modules from different dirs" = {
-        expr =
-          let
-            result = discoverModules modulesFixtures {
-              nixos = [
-                "nixos"
-                "shared"
-              ];
-            };
-            common = result.nixos.common;
-          in
-          builtins.isAttrs common
-          && builtins.isAttrs common._module
-          && builtins.isList common._module.imports;
-        expected = true;
-      };
-      "merged module imports contain both default.nix paths" = {
-        expr =
-          let
-            result = discoverModules modulesFixtures {
-              nixos = [
-                "nixos"
-                "shared"
-              ];
-            };
-            imports = result.nixos.common._module.imports;
-          in
-          builtins.all (p: hasSuffix "default.nix" (toString p)) imports && length imports == 2;
-        expected = true;
-      };
-      "discovers home modules" = {
-        expr =
-          attrNames
-            (discoverModules modulesFixtures {
-              home = [ "home" ];
-            }).home;
-        expected = [ "desktop" ];
-      };
-      "multiple module types in one call" = {
-        expr =
-          (attrNames
-            (discoverModules modulesFixtures {
-              nixos = [ "nixos" ];
-              home = [ "home" ];
-            }).nixos
-          )
-          ++ (attrNames
-            (discoverModules modulesFixtures {
-              nixos = [ "nixos" ];
-              home = [ "home" ];
-            }).home
-          );
-        expected = [
-          "common"
-          "my-service"
-          "desktop"
-        ];
-      };
-      "returns empty for a missing type dir" = {
-        expr =
-          (discoverModules modulesFixtures {
-            nixos = [ "nonexistent" ];
-          }).nixos;
-        expected = { };
-      };
-      "returns empty for an empty dirMap" = {
-        expr = discoverModules modulesFixtures { };
-        expected = { };
-      };
-    };
+
+    "returns [] when type dir has no by-name subdir" = assertEq (validateByName fixtures "modules") [ ];
+
+    "returns [] when type dir does not exist" = assertEq (validateByName fixtures "nonexistent") [ ];
   };
 
-  # ---- discoverSystems ----
+  discoverScopedDirs = {
+    "maps scope and name to default.nix paths" = assertEq (discoverScopedDirs fixtures "systems") {
+      aarch64-darwin.macbook = fixtures + "/systems/aarch64-darwin/macbook/default.nix";
+      x86_64-linux.myhost = fixtures + "/systems/x86_64-linux/myhost/default.nix";
+    };
+
+    "returns empty attrsets for scopes whose subdirs lack default.nix" =
+      assertEq (discoverScopedDirs (fixtures + "/packages") "by-name")
+        {
+          co = { };
+          no = { };
+          xx = { };
+        };
+
+    "returns {} for missing dir" = assertEq (discoverScopedDirs fixtures "nonexistent") { };
+  };
+
   discoverSystems = {
-    tests = {
-      "discovers systems grouped by arch-format" = {
-        expr = attrNames (discoverSystems fixturesDir "systems");
-        expected = [
-          "aarch64-darwin"
-          "x86_64-linux"
-        ];
-      };
-      "hosts listed per arch-format" = {
-        expr = attrNames (discoverSystems fixturesDir "systems")."x86_64-linux";
-        expected = [ "myhost" ];
-      };
-      "system value is the default.nix path" = {
-        expr = hasSuffix "default.nix" (
-          toString (discoverSystems fixturesDir "systems")."x86_64-linux".myhost
-        );
-        expected = true;
-      };
-      "discovers darwin configs" = {
-        expr = attrNames (discoverSystems fixturesDir "systems")."aarch64-darwin";
-        expected = [ "macbook" ];
-      };
-      "returns {} for nonexistent dir" = {
-        expr = discoverSystems (fixturesDir + "/nonexistent") "systems";
-        expected = { };
-      };
+    "groups hosts by arch-format" = assertEq (discoverSystems fixtures "systems") {
+      aarch64-darwin.macbook = fixtures + "/systems/aarch64-darwin/macbook/default.nix";
+      x86_64-linux.myhost = fixtures + "/systems/x86_64-linux/myhost/default.nix";
     };
+
+    "returns {} for missing dir" = assertEq (discoverSystems (fixtures + "/nonexistent") "systems") { };
   };
 
-  # ---- discoverHomes ----
   discoverHomes = {
-    tests = {
-      "discovers homes grouped by arch-format" = {
-        expr = attrNames (discoverHomes fixturesDir "homes");
-        expected = [
-          "aarch64-darwin"
-          "x86_64-linux"
-        ];
-      };
-      "homes keyed by user@host" = {
-        expr = attrNames (discoverHomes fixturesDir "homes")."x86_64-linux";
-        expected = [ "alice@myhost" ];
-      };
-      "home value is the default.nix path" = {
-        expr = hasSuffix "default.nix" (
-          toString (discoverHomes fixturesDir "homes")."x86_64-linux"."alice@myhost"
-        );
-        expected = true;
-      };
-      "discovers darwin homes" = {
-        expr = (discoverHomes fixturesDir "homes")."aarch64-darwin" ? "alice@macbook";
-        expected = true;
-      };
-      "returns {} for nonexistent dir" = {
-        expr = discoverHomes (fixturesDir + "/nonexistent") "homes";
-        expected = { };
-      };
+    "groups user@host entries by arch-format" = assertEq (discoverHomes fixtures "homes") {
+      aarch64-darwin."alice@macbook" = fixtures + "/homes/aarch64-darwin/alice@macbook/default.nix";
+      x86_64-linux."alice@myhost" = fixtures + "/homes/x86_64-linux/alice@myhost/default.nix";
     };
+
+    "returns {} for missing dir" = assertEq (discoverHomes (fixtures + "/nonexistent") "homes") { };
   };
 
-  # ---- loadModules ----
   loadModules = {
-    tests = {
-      "recursively finds all .nix files" = {
-        expr = length (loadModules modulesFixtures);
-        expected = 4;
-      };
-      "all results are paths ending with .nix" = {
-        expr = builtins.all (f: hasSuffix ".nix" (toString f)) (loadModules modulesFixtures);
-        expected = true;
-      };
-      "finds files in deeply nested dirs" = {
-        expr = length (loadModules (fixturesDir + "/packages/by-name"));
-        expected = 2;
-      };
-    };
+    "recursively finds all .nix files, files before subdirs" =
+      assertEq (loadModules (fixtures + "/lib"))
+        [
+          (fixtures + "/lib/default.nix")
+          (fixtures + "/lib/helpers/default.nix")
+          (fixtures + "/lib/utils/default.nix")
+        ];
+
+    "includes non-default.nix files and ignores non-.nix files" =
+      assertEq (loadModules (fixtures + "/packages/by-name"))
+        [
+          (fixtures + "/packages/by-name/co/cowsay/package.nix")
+          (fixtures + "/packages/by-name/xx/badshard/package.nix")
+        ];
+
+    "finds every .nix file in nested module tree" =
+      let
+        files = loadModules modulesDir;
+      in
+      assertTrue (
+        builtins.length files == 4 && builtins.all (p: lib.hasSuffix ".nix" (toString p)) files
+      );
   };
 
-  # ---- collectModules ----
   collectModules = {
-    tests = {
-      "flattens a flat attrset of modules" = {
-        expr = length (collectModules {
+    "flattens flat and deeply nested attrsets" = assertEq (builtins.length (collectModules {
+      a = {
+        imports = [ ];
+      };
+      b.c.d = {
+        config.x = 1;
+      };
+    })) 2;
+
+    "treats paths, functions, and functors as leaves" = assertEq (builtins.length (collectModules {
+      p = ./default.nix;
+      f = x: x;
+      functor = {
+        __functor = _: x: x;
+        nested.ignored = 1;
+      };
+    })) 3;
+
+    "treats attrsets with any module marker as leaves without descending" =
+      let
+        keyed = {
+          key = "k";
+          nested = {
+            a = 1;
+            b = 2;
+          };
+        };
+      in
+      assertEq
+        (collectModules {
           a = {
-            imports = [ ];
+            _class = "nixos";
           };
           b = {
-            config.test = 1;
+            _file = "/b.nix";
           };
-        });
-        expected = 2;
-      };
-      "flattens nested attrs" = {
-        expr = length (collectModules {
-          a.b = {
+          c = {
+            config.x = 1;
+          };
+          d = {
+            disabledModules = [ "x" ];
+          };
+          e = {
             imports = [ ];
           };
-          a.c = {
-            config.test = 1;
+          f = keyed;
+          g = {
+            options.x = { };
           };
-        });
-        expected = 2;
+        })
+        [
+          { _class = "nixos"; }
+          { _file = "/b.nix"; }
+          { config.x = 1; }
+          { disabledModules = [ "x" ]; }
+          { imports = [ ]; }
+          keyed
+          { options.x = { }; }
+        ];
+
+    "skips empty attrsets and empty nested attrsets" = assertEq (collectModules {
+      empty = { };
+      deep.empty = { };
+      real = {
+        imports = [ ];
       };
-      "handles empty attrs" = {
-        expr = length (collectModules { });
-        expected = 0;
-      };
-      "treats functions as leaf" = {
-        expr = length (collectModules {
-          a = x: x;
-        });
-        expected = 1;
-      };
-      "treats paths as leaf" = {
-        expr = length (collectModules {
-          a = ./default.nix;
-        });
-        expected = 1;
-      };
-      "treats attrsets with imports as leaf" = {
-        expr = length (collectModules {
-          a = {
-            imports = [ ./a.nix ];
-          };
-        });
-        expected = 1;
-      };
-      "treats attrsets with options as leaf" = {
-        expr = length (collectModules {
-          a = {
-            options.services = { };
-          };
-        });
-        expected = 1;
-      };
-      "treats attrsets with config as leaf" = {
-        expr = length (collectModules {
-          a = {
-            config.services = { };
-          };
-        });
-        expected = 1;
-      };
-      "deeply nested 3+ levels" = {
-        expr = length (collectModules {
-          a.b.c = {
-            imports = [ ];
-          };
-        });
-        expected = 1;
-      };
-      "mixed types in the same tree" = {
-        expr = length (collectModules {
-          a = x: x;
-          b = ./default.nix;
-          c.dir = {
-            imports = [ ];
-          };
-        });
-        expected = 3;
-      };
-      "empty nested attrset is skipped" = {
-        expr = length (collectModules {
-          a = { };
-          b = {
-            imports = [ ];
-          };
-        });
-        expected = 1;
-      };
-    };
+    }) [ { imports = [ ]; } ];
+
+    "returns [] for empty input" = assertEq (collectModules { }) [ ];
   };
 }

@@ -13,13 +13,7 @@
       src = ./.;
       namespace = "myproject";
       outputsBuilder =
-        {
-          pkgs,
-          system,
-          lib,
-          namespace,
-          ...
-        }:
+        { pkgs, ... }:
         {
           formatter = pkgs.nixfmt;
         };

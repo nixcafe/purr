@@ -1,72 +1,41 @@
-# Compute the full test report in a single pure evaluation.
+# Full PASS/FAIL report in a single pure evaluation: `{ failedCount; reportText; records; }`.
 #
-#   nix eval --json --impure --expr '
-#     let lib = (builtins.getFlake "github:nix-community/nixpkgs.lib").lib;
-#     in import ./tests/report.nix { inherit lib; }'
-#
-# Returns `{ failedCount; reportText; records; }`.  The `purr-tests` check
-# derivation writes `reportText` into its `$out` and fails the build when
-# `failedCount > 0`, so:
-#
-#   - tests pass:  nix build .#checks.x86_64-linux.purr-tests && cat result
-#   - tests fail:  nix log <purr-tests-drv>   (build fails with the report)
+# The `purr-tests` check writes `reportText` to `$out` and fails when
+# `failedCount > 0`.
 { lib }:
 let
-  inherit (lib)
-    concatMap
-    concatStringsSep
-    filter
-    length
-    map
-    toJSON
-    ;
+  runner = import ./runner.nix { inherit lib; };
+  tests = import ./list-tests.nix { inherit lib; };
 
-  runner = import ./runner.nix {
-    inherit lib;
-  };
-
-  tests = import ./list-tests.nix {
-    inherit lib;
-  };
+  # Each file is evaluated once, however many tests it holds.
+  suites = lib.genAttrs (lib.unique (map (t: t.file) tests)) (
+    file: import (./. + "/${file}") { inherit lib; }
+  );
 
   recordOf =
     t:
     let
-      m = import (./. + "/${t.file}") {
-        inherit lib;
-      };
-      failures = runner.runTest t.group t.test m.${t.group}.tests.${t.test};
+      failures = runner.runTest t.group t.test suites.${t.file}.${t.group}.tests.${t.test};
     in
-    {
-      inherit (t) file group test;
+    t
+    // {
       status = if failures == [ ] then "PASS" else "FAIL";
-      failure = if failures == [ ] then null else builtins.head failures;
+      failure = lib.head (failures ++ [ null ]);
     };
 
   records = map recordOf tests;
-  failed = filter (r: r.status == "FAIL") records;
-  failedCount = length failed;
-  passedCount = length records - failedCount;
+  failedCount = lib.count (r: r.status == "FAIL") records;
 
   describe =
     r:
-    if r.status == "PASS" then
-      "PASS  ${r.file} :: ${r.group} :: ${r.test}"
-    else
-      let
-        f = r.failure;
-        detail =
-          if f ? error then
-            "      error: ${f.error}"
-          else
-            "      expected: ${toJSON f.expected}\n      result:   ${toJSON f.result}";
-      in
-      "FAIL  ${r.file} :: ${r.group} :: ${r.test}\n${detail}";
+    "${r.status}  ${r.file} :: ${r.group} :: ${r.test}"
+    + lib.optionalString (r.failure != null) "\n${runner.formatFailure r.failure}";
 
-  reportText =
-    concatStringsSep "\n" (map describe records)
-    + "\n\n[summary] ${toString passedCount} passed, ${toString failedCount} failed, ${toString (length records)} total";
+  summary = "${
+    toString (builtins.length records - failedCount)
+  } passed, ${toString failedCount} failed, ${toString (builtins.length records)} total";
 in
 {
-  inherit failedCount reportText records;
+  inherit failedCount records;
+  reportText = lib.concatMapStringsSep "\n" describe records + "\n\n[summary] ${summary}";
 }

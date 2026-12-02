@@ -1,255 +1,305 @@
-# Shared harness for hermetic integration tests.
-#
-# Builds purr's lib (exactly like lib.nix), the real-evaluation mocks for
-# nixpkgs / home-manager / nix-darwin, and the shim options needed to evaluate
-# the generated system/home modules through the real `lib.evalModules`.
+# Fixture bindings and shared module-eval helpers for the integration tests.
 { lib }:
 let
-  attrsMod = import ../../lib/attrs.nix;
-  systemsMod = import ../../lib/systems.nix;
-  fs = import ../../lib/fs.nix;
-  mods = import ../../lib/modules.nix {
-    inherit fs lib;
-  };
-  confs = import ../../lib/configs.nix {
-    inherit lib;
-  };
-  nsm = import ../../lib/namespacedModules.nix;
-  resolver = import ../../lib/resolveDir.nix {
-    inherit lib;
-  };
-  libBuilder = import ../../lib/purrLib.nix {
-    inherit lib;
-    attrs = attrsMod;
-    modules = mods;
-    namespacedModules = nsm;
-  };
-  autoMods = import ../../lib/autoModules.nix {
-    modules = mods;
-  };
-  mkFlakeLib = import ../../lib/mkFlake.nix {
-    inherit lib autoMods;
-    attrs = attrsMod;
-    confs = confs;
-    mods = mods;
-    nsm = nsm;
-    purrLib = libBuilder;
-    resolveDir = resolver;
-    systems = systemsMod;
+  helpers = import ../helpers.nix { inherit lib; };
+
+  inherit (helpers) assertEq;
+  inherit (lib) attrNames sort;
+
+  projectDir = ./project;
+  nestedDir = ./nested-project;
+
+  inputs = helpers.mkMockInputs { eval = true; };
+
+  serverMeta = {
+    tier = "prod";
+    region = "us-east";
   };
 
-  systemShim = {
-    options = {
-      networking.hostName = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-      };
-      system.stateVersion = lib.mkOption {
-        type = lib.types.str;
-      };
-      system.build.toplevel = lib.mkOption {
-        type = lib.types.raw;
-      };
-      system.build.images = lib.mkOption {
-        type = lib.types.attrs;
-        default = { };
-      };
-      environment.systemPackages = lib.mkOption {
-        type = lib.types.listOf lib.types.raw;
-        default = [ ];
-      };
-      services.openssh.enable = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-      };
-      users.users = lib.mkOption {
-        type = lib.types.attrsOf lib.types.attrs;
-        default = { };
-      };
-      nixpkgs.config = lib.mkOption {
-        type = lib.types.attrs;
-        default = { };
-      };
-      nixpkgs.overlays = lib.mkOption {
-        type = lib.types.listOf lib.types.raw;
-        default = [ ];
-      };
-      "home-manager".users = lib.mkOption {
-        type = lib.types.attrs;
-        default = { };
-      };
-      "home-manager".useGlobalPkgs = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-      };
-      "home-manager".useUserPackages = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-      };
-      "home-manager".extraSpecialArgs = lib.mkOption {
-        type = lib.types.attrs;
-        default = { };
+  evalNixos =
+    modules:
+    helpers.mkEvalModules {
+      inherit modules;
+      specialArgs.pkgs = { };
+    };
+
+  evalHome =
+    modules:
+    helpers.mkEvalModules {
+      inherit modules;
+      shim = helpers.homeShim;
+      specialArgs.pkgs = { };
+    };
+
+  # A bridged user's imports, linked home file included, evaluated against the
+  # home shim with the `extraSpecialArgs` home-manager would pass them.
+  evalBridgedUser =
+    system: user:
+    helpers.mkEvalModules {
+      modules = system.config.home-manager.users.${user}.imports;
+      shim = helpers.homeShim;
+      specialArgs = system.config.home-manager.extraSpecialArgs // {
+        pkgs = { };
       };
     };
-  };
 
-  homeShim = {
-    options = {
-      home.username = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-      };
-      home.homeDirectory = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-      };
-      home.stateVersion = lib.mkOption {
-        type = lib.types.str;
-      };
-      home.packages = lib.mkOption {
-        type = lib.types.listOf lib.types.raw;
-        default = [ ];
-      };
-      activationPackage = lib.mkOption {
-        type = lib.types.raw;
-        default = null;
-      };
-    };
-  };
+  evalBridgedHome = system: user: (evalBridgedUser system user).config.home;
 
-  moduleShim = {
-    options = {
-      environment.systemPackages = lib.mkOption {
-        type = lib.types.listOf lib.types.raw;
-        default = [ ];
-      };
-      services.openssh.enable = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-      };
-    };
-  };
-
-  evalNixosSystem =
+  # Shared end-to-end checks for flat 1-level module exports, key deduplication,
+  # disabledModules, and lib isolation across mkFlake and flake-parts.
+  nestedModuleTests =
     {
-      modules,
-      system,
-      specialArgs,
+      nestedNs,
+      nestedNoNs,
+      baseModule,
+      # How a consumer names an exported module in `disabledModules`.
+      disabledModulesFor ? lib.singleton,
     }:
     let
-      eval = lib.evalModules {
-        modules = [ systemShim ] ++ modules;
-        inherit specialArgs;
-      };
+      evalDedup =
+        mods:
+        let
+          c =
+            (evalNixos [
+              mods.default
+              mods.services
+              mods.net
+              {
+                config.nested.openssh.enable = true;
+                config.nested.net.enable = true;
+                config.nested.net.vpn = true;
+              }
+            ]).config;
+        in
+        {
+          commonA = c.nested.common.a;
+          commonB = c.nested.common.b;
+          netEnable = c.nested.net.enable;
+          netVpn = c.nested.net.vpn;
+          openssh = c.services.openssh.enable;
+        };
+
+      evalDisabledNet =
+        mods:
+        let
+          e = evalNixos [
+            mods.default
+            {
+              disabledModules = disabledModulesFor mods.net;
+              config.nested.openssh.enable = true;
+            }
+          ];
+        in
+        {
+          hasNetOption = e.options.nested ? net;
+          commonA = e.config.nested.common.a;
+          commonB = e.config.nested.common.b;
+          openssh = e.config.services.openssh.enable;
+        };
+
+      evalNestedTree =
+        mods:
+        let
+          net =
+            (evalNixos [
+              mods.net
+              {
+                config.nested.net.enable = true;
+                config.nested.net.vpn = true;
+              }
+            ]).config.nested.net;
+          common = (evalNixos [ mods.common ]).config.nested.common;
+          dflt =
+            (evalNixos [
+              mods.default
+              {
+                config.nested.openssh.enable = true;
+                config.nested.net.vpn = true;
+              }
+            ]).config;
+        in
+        {
+          openssh =
+            (evalNixos [
+              mods.services
+              { config.nested.openssh.enable = true; }
+            ]).config.services.openssh.enable;
+          netEnable = net.enable;
+          netVpn = net.vpn;
+          commonA = common.a;
+          commonB = common.b;
+          defaultNetEnable = dflt.nested.net.enable;
+          defaultNetVpn = dflt.nested.net.vpn;
+          defaultOpenssh = dflt.services.openssh.enable;
+        };
     in
     {
-      _type = "nixosSystem";
-      inherit modules system specialArgs;
-      inherit (eval) config;
-      pkgs = {
-        inherit system;
-      };
-    };
-
-  evalDarwinSystem =
-    {
-      modules,
-      system,
-      specialArgs,
-    }:
-    let
-      eval = lib.evalModules {
-        modules = [ systemShim ] ++ modules;
-        inherit specialArgs;
-      };
-    in
-    {
-      _type = "darwinSystem";
-      inherit modules system specialArgs;
-      inherit (eval) config;
-      pkgs = {
-        inherit system;
-      };
-    };
-
-  evalHomeConfiguration =
-    {
-      pkgs,
-      modules,
-      extraSpecialArgs,
-      ...
-    }@args:
-    let
-      hmLib = args.lib or null;
-      eval = lib.evalModules {
-        modules = [ homeShim ] ++ modules;
-        specialArgs = if hmLib != null then extraSpecialArgs // { lib = hmLib; } else extraSpecialArgs;
-      };
-    in
-    {
-      _type = "homeConfiguration";
-      inherit modules extraSpecialArgs pkgs;
-      inherit (eval) config;
-      activationPackage = eval.config.activationPackage;
-    };
-
-  nixpkgsMock = {
-    outPath = ./mocks/nixpkgs;
-    __toString = self: self.outPath;
-    lib = lib // {
-      nixosSystem = evalNixosSystem;
-    };
-  };
-
-  # Build a second nixpkgs-shaped mock that imports from `importTarget` and
-  # tags the nixosSystem result with a `nixpkgsMarker`, so tests can prove
-  # which input purr consumed to build a config (and for per-system pkgs).
-  makeNixpkgsMock =
-    { marker, importTarget }:
-    let
-      base = nixpkgsMock;
-    in
-    {
-      outPath = importTarget;
-      __toString = self: self.outPath;
-      lib = base.lib // {
-        nixosSystem =
-          args:
-          (base.lib.nixosSystem args)
-          // {
-            nixpkgsMarker = marker;
+      "nested-project exports only flat top-level keys with no _module or deep nesting" =
+        assertEq
+          {
+            nsNixos = sort builtins.lessThan (attrNames nestedNs.nixosModules);
+            noNsNixos = sort builtins.lessThan (attrNames nestedNoNs.nixosModules);
+            home = sort builtins.lessThan (attrNames nestedNs.homeModules);
+            darwin = sort builtins.lessThan (attrNames nestedNs.darwinModules);
+            anyUnderscoreModule = builtins.any (m: m ? _module) [
+              nestedNs.nixosModules.net
+              nestedNs.nixosModules.services
+              nestedNs.nixosModules.common
+              nestedNoNs.nixosModules.net
+              nestedNoNs.nixosModules.services
+            ];
+            anyDeepAttr =
+              (nestedNs.nixosModules.net ? vpn)
+              || (nestedNs.nixosModules.services ? openssh)
+              || (nestedNoNs.nixosModules.net ? vpn)
+              || (nestedNoNs.nixosModules.services ? openssh);
+          }
+          {
+            nsNixos = [
+              "common"
+              "default"
+              "net"
+              "services"
+            ];
+            noNsNixos = [
+              "common"
+              "default"
+              "net"
+              "services"
+            ];
+            home = [
+              "default"
+              "git"
+            ];
+            darwin = [
+              "common"
+              "default"
+            ];
+            anyUnderscoreModule = false;
+            anyDeepAttr = false;
           };
-      };
-    };
 
-  homeManagerMock = {
-    lib.homeManagerConfiguration = evalHomeConfiguration;
-    nixosModules.home-manager = {
-      _file = "mock-home-manager-nixos";
-    };
-    darwinModules.home-manager = {
-      _file = "mock-home-manager-darwin";
-    };
-  };
+      "nested top-level modules aggregate subdirectories, merge shared, and bundle into default" =
+        let
+          expected = {
+            openssh = true;
+            netEnable = true;
+            netVpn = true;
+            commonA = true;
+            commonB = true;
+            defaultNetEnable = false;
+            defaultNetVpn = true;
+            defaultOpenssh = true;
+          };
+        in
+        assertEq
+          {
+            named = evalNestedTree nestedNs.nixosModules;
+            nullNs = evalNestedTree nestedNoNs.nixosModules;
+          }
+          {
+            named = expected;
+            nullNs = expected;
+          };
 
-  darwinMock = {
-    lib.darwinSystem = evalDarwinSystem;
-  };
+      "importing default with top-level modules deduplicates by key (named and null namespace)" =
+        let
+          expected = {
+            commonA = true;
+            commonB = true;
+            netEnable = true;
+            netVpn = true;
+            openssh = true;
+          };
+        in
+        assertEq
+          {
+            named = evalDedup nestedNs.nixosModules;
+            nullNs = evalDedup nestedNoNs.nixosModules;
+          }
+          {
+            named = expected;
+            nullNs = expected;
+          };
 
-  inputs = {
-    nixpkgs = nixpkgsMock;
-    home-manager = homeManagerMock;
-    nix-darwin = darwinMock;
-  };
+      "disabledModules disables group module net (named and null namespace)" =
+        let
+          expected = {
+            hasNetOption = false;
+            commonA = true;
+            commonB = true;
+            openssh = true;
+          };
+        in
+        assertEq
+          {
+            named = evalDisabledNet nestedNs.nixosModules;
+            nullNs = evalDisabledNet nestedNoNs.nixosModules;
+          }
+          {
+            named = expected;
+            nullNs = expected;
+          };
+
+      "disabledModules disables single-file top-level module services" =
+        let
+          e = evalNixos [
+            nestedNs.nixosModules.default
+            {
+              disabledModules = disabledModulesFor nestedNs.nixosModules.services;
+              config.nested.net.vpn = true;
+            }
+          ];
+        in
+        assertEq
+          {
+            hasOpensshOption = e.options.nested ? openssh;
+            commonA = e.config.nested.common.a;
+            netVpn = e.config.nested.net.vpn;
+          }
+          {
+            hasOpensshOption = false;
+            commonA = true;
+            netVpn = true;
+          };
+
+      "importing an exported module does not clobber global lib for unrelated modules" =
+        let
+          e = evalNixos [
+            baseModule
+            (
+              { lib, ... }:
+              {
+                options.unrelated.hasDemoLib = lib.mkOption {
+                  type = lib.types.bool;
+                  default = lib ? demo;
+                };
+              }
+            )
+          ];
+        in
+        assertEq
+          {
+            greeting = e.config.demo.base.greeting;
+            hasDemoLib = e.config.unrelated.hasDemoLib;
+          }
+          {
+            greeting = "HI";
+            hasDemoLib = false;
+          };
+    };
 in
-{
+helpers
+// {
   inherit
+    evalBridgedHome
+    evalBridgedUser
+    evalHome
+    evalNixos
     inputs
-    makeNixpkgsMock
-    mkFlakeLib
-    moduleShim
-    homeShim
-    systemShim
+    nestedDir
+    nestedModuleTests
+    projectDir
+    serverMeta
     ;
-  inherit (mkFlakeLib) mkFlake;
 }

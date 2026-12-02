@@ -1,247 +1,274 @@
-# Unit tests for lib/autoModules.nix: per-system auto-discovery.
 { lib }:
 let
-  inherit (lib) attrNames sort;
+  inherit (import ../helpers.nix { inherit lib; })
+    assertAttrNames
+    assertEq
+    assertSubset
+    mkSuite
+    purr
+    ;
+  inherit (purr)
+    autoFormatter
+    autoModules
+    autoPackages
+    overlayModules
+    templateModules
+    ;
 
-  fs = import ../../lib/fs.nix;
-  mods = import ../../lib/modules.nix {
-    inherit fs lib;
-  };
-  autoMods = import ../../lib/autoModules.nix {
-    modules = mods;
-  };
+  fixtures = ../fixtures;
+  project = ../integration/project;
 
-  fixturesDir = ../fixtures;
-
-  mockPkgs = {
+  pkgs = {
+    system = "x86_64-linux";
     stdenv = "mock-stdenv";
     lib = "pkgs-lib";
-    system = "x86_64-linux";
     hello = "hello-drv";
   };
+
+  ctx = {
+    src = fixtures;
+    inherit pkgs;
+    purrLib = lib;
+    namespace = null;
+    inputs = { };
+    dir = "packages";
+  };
+  discovered = discover: args: discover (ctx // args);
+
+  templateCtx = {
+    src = fixtures;
+    dir = "templates";
+    purrLib = lib;
+    namespace = null;
+    inputs = { };
+  };
+  overlays =
+    dir:
+    overlayModules {
+      src = fixtures;
+      inherit dir;
+    };
+
+  regular = [
+    "extra-test"
+    "hello"
+    "plain"
+    "spread-test"
+  ];
+
+  # The argument-sensitive `hello` package of the integration project.
+  helloArgs = {
+    src = project;
+    dir = "packages";
+    namespace = "demo";
+    purrLib = lib // {
+      demo.strings.upper.upper = lib.toUpper;
+    };
+  };
 in
-{
-  overlayModules = {
-    tests = {
-      "returns {} when overlaysDir is null" = {
-        expr = autoMods.overlayModules fixturesDir null;
-        expected = { };
-      };
-      "returns {} when overlaysDir does not exist" = {
-        expr = autoMods.overlayModules fixturesDir "nonexistent";
-        expected = { };
-      };
-      "discovers overlays as callable functions" = {
-        expr =
-          let
-            result = autoMods.overlayModules fixturesDir "overlays";
-          in
-          builtins.isFunction result.custom;
-        expected = true;
-      };
-      "applied overlay yields its attrset" = {
-        expr =
-          let
-            result = autoMods.overlayModules fixturesDir "overlays";
-            final = {
-              hello = "final-hello";
-            };
-          in
-          (result.custom final { }).custom;
-        expected = "final-hello";
-      };
-      "plain overlays pass through unwrapped (keep their own source location)" = {
-        expr =
-          let
-            result = autoMods.overlayModules fixturesDir "overlays";
-          in
-          {
-            isFunction = builtins.isFunction result.custom;
-            applied = (result.custom { hello = "h"; } { }).custom;
-          };
-        expected = {
-          isFunction = true;
-          applied = "h";
-        };
-      };
-      "function-returning overlays are still normalized" = {
-        expr =
-          let
-            result = autoMods.overlayModules fixturesDir "overlays";
-          in
-          (result.doubleApplied { hello = "double-hello"; } { }).doubleApplied;
-        expected = "double-hello";
-      };
-    };
-  };
-
-  templateModules = {
-    tests = {
-      "returns {} when templatesDir is null" = {
-        expr = autoMods.templateModules fixturesDir null false lib null { } { };
-        expected = { };
-      };
-      "non-function template files pass through as-is" = {
-        expr =
-          let
-            result = autoMods.templateModules fixturesDir "templates" false lib null { } { };
-          in
-          result.plain;
-        expected = {
-          plain = true;
-        };
-      };
-    };
-  };
-
-  autoFormatter = {
-    tests = {
-      "returns null when formatterDir is null" = {
-        expr = autoMods.autoFormatter fixturesDir mockPkgs lib null { } { } null;
-        expected = null;
-      };
-    };
-  };
-
+mkSuite {
   autoModules = {
-    tests = {
-      "returns {} when dir is null" = {
-        expr = autoMods.autoModules fixturesDir mockPkgs lib null { } { } null false;
-        expected = { };
-      };
-      "discovers regular modules when packagesByName is false" = {
-        expr =
-          let
-            result = autoMods.autoModules fixturesDir mockPkgs lib null { } { } "packages" false;
-          in
-          sort (a: b: a < b) (attrNames result);
-        expected = [
-          "extra-test"
-          "hello"
-          "lib-check"
-          "plain"
-          "spread-test"
-        ];
-      };
-      "discovers regular and by-name modules when packagesByName is true" = {
-        expr =
-          let
-            result = autoMods.autoModules fixturesDir mockPkgs lib null { } { } "packages" true;
-          in
-          sort (a: b: a < b) (attrNames result);
-        expected = [
-          "badshard"
-          "cowsay"
-          "extra-test"
-          "hello"
-          "lib-check"
-          "plain"
-          "spread-test"
-        ];
-      };
-      "non-function module files pass through as-is" = {
-        expr =
-          let
-            result = autoMods.autoModules fixturesDir mockPkgs lib null { } { } "packages" false;
-          in
-          result.plain;
-        expected = {
-          plain = true;
+    "a null dir discovers nothing" = assertEq (discovered autoModules { dir = null; }) { };
+    "a missing dir discovers nothing" = assertEq (discovered autoModules { dir = "nonexistent"; }) { };
+    "by-name packages are only found with byName" =
+      assertEq
+        {
+          plain = builtins.attrNames (discovered autoModules { });
+          byName = builtins.attrNames (discovered autoModules { byName = true; });
+        }
+        {
+          plain = regular;
+          byName = lib.sort lib.lessThan (
+            regular
+            ++ [
+              "badshard"
+              "cowsay"
+            ]
+          );
         };
-      };
-      "module receives pkgs attributes spread" = {
-        expr =
-          let
-            result = autoMods.autoModules fixturesDir mockPkgs lib null { } { } "packages" false;
-          in
-          result.hello.type;
-        expected = "regular";
-      };
-      "module receives extraArgs" = {
-        expr =
-          let
-            result = autoMods.autoModules fixturesDir mockPkgs lib null { } {
-              myCustom = "extra-value";
-            } "packages" false;
-          in
-          result.extra-test.myCustom;
-        expected = "extra-value";
-      };
-      "module lib override wins over pkgs.lib" = {
-        expr =
-          let
-            result = autoMods.autoModules fixturesDir mockPkgs "custom-lib" null { } { } "packages" false;
-          in
-          result.spread-test.libWorks;
-        expected = true;
-      };
-      "module receives spread pkgs attrs like stdenv" = {
-        expr =
-          let
-            result = autoMods.autoModules fixturesDir mockPkgs "custom-lib" null { } { } "packages" false;
-          in
-          result.spread-test.foundStdenv;
-        expected = true;
-      };
-    };
+    "non-function modules pass through" = assertEq (discovered autoModules { }).plain { plain = true; };
+    "function modules get pkgs spread, with purr's lib on top" =
+      assertEq (discovered autoModules { purrLib = "custom-lib"; }).spread-test
+        {
+          foundStdenv = true;
+          libWorks = true;
+        };
+    "modules get pkgs, system, namespace and lib" =
+      assertSubset (discovered autoModules helloArgs).hello
+        {
+          outPath = "hello-pkg-x86_64-linux";
+          namespace = "demo";
+          system = "x86_64-linux";
+          libHasNs = true;
+          upper = "ABC";
+        };
+    "modules get extraArgs" =
+      assertEq (discovered autoModules { extraArgs.myCustom = "extra-value"; }).extra-test.myCustom
+        "extra-value";
+    "modules get the raw inputs, extraArgs cannot replace them" =
+      assertEq
+        (discovered autoModules {
+          inherit (ctx) src;
+          dir = "inputs-probe-packages";
+          inputs.rawMarker = "raw";
+          extraArgs.inputs.rawMarker = "evil";
+        }).inputs-probe
+        {
+          rawMarker = "raw";
+          seesEffectiveOnly = false;
+        };
+    "modules in other dirs get pkgs too" = assertEq (discovered autoModules {
+      src = project;
+      dir = "checks";
+    }) { lint = "check-x86_64-linux"; };
   };
 
   autoPackages = {
-    tests = {
-      "returns {} when dir is null" = {
-        expr = autoMods.autoPackages fixturesDir mockPkgs lib null { } { } null false;
-        expected = { };
-      };
-      "discovers the same packages as autoModules" = {
-        expr =
-          let
-            regular = autoMods.autoModules fixturesDir mockPkgs lib null { } { } "packages" false;
-            overridable = autoMods.autoPackages fixturesDir mockPkgs lib null { } { } "packages" false;
-          in
-          sort (a: b: a < b) (attrNames overridable) == sort (a: b: a < b) (attrNames regular);
-        expected = true;
-      };
-      "each discovered package is wrapped overridable" = {
-        expr =
-          let
-            result = autoMods.autoPackages fixturesDir mockPkgs lib null { } { } "packages" false;
-          in
-          (result.hello.override { }).type;
-        expected = "regular";
-      };
-      "override re-invokes the package with merged args" = {
-        expr =
-          let
-            result = autoMods.autoPackages fixturesDir mockPkgs lib null { } { } "packages" false;
-          in
-          (result.extra-test.override { myCustom = "overridden"; }).myCustom;
-        expected = "overridden";
-      };
-      "non-function packages pass through untouched" = {
-        expr =
-          let
-            result = autoMods.autoPackages fixturesDir mockPkgs lib null { } { } "packages" false;
-          in
-          result.plain;
-        expected = {
-          plain = true;
+    "a null dir discovers nothing" = assertEq (discovered autoPackages { dir = null; }) { };
+    "discovers what autoModules discovers" = assertEq (builtins.attrNames (
+      discovered autoPackages { byName = true; }
+    )) (builtins.attrNames (discovered autoModules { byName = true; }));
+    "function packages are overridable" =
+      assertEq
+        {
+          called = ((discovered autoPackages { }).hello.override { }).type;
+          byName = ((discovered autoPackages { byName = true; }).cowsay.override { }).type;
+        }
+        {
+          called = "regular";
+          byName = "by-name";
         };
-      };
-      "auto-registers into a pkgs fixpoint and resolves cross-package deps" = {
-        expr =
-          let
-            overlay = final: _: autoMods.autoPackages fixturesDir final lib null { } { } "packagesCross" false;
-            pkgs = lib.fix (self: mockPkgs // overlay self { });
-          in
-          {
-            registered = pkgs ? base;
-            wrapperSeesBase = pkgs.wrapper.wrapped;
+    "override re-invokes the package with merged args" =
+      assertEq ((discovered autoPackages { }).extra-test.override { myCustom = "overridden"; }).myCustom
+        "overridden";
+    "non-function packages pass through" = assertEq (discovered autoPackages { }).plain {
+      plain = true;
+    };
+    "packages see each other through the pkgs fixpoint" =
+      let
+        overlay =
+          final: _:
+          discovered autoPackages {
+            pkgs = final;
+            dir = "packagesCross";
           };
-        expected = {
+        fixed = lib.fix (self: pkgs // overlay self { });
+      in
+      assertEq
+        {
+          registered = fixed ? base;
+          wrapperSeesBase = fixed.wrapper.wrapped;
+        }
+        {
           registered = true;
           wrapperSeesBase = "base";
         };
-      };
-    };
+  };
+
+  autoFormatter = {
+    "the formatter file is called with pkgs" = assertEq (autoFormatter (
+      ctx
+      // {
+        src = project;
+        dir = "formatters";
+      }
+    )) "hello-drv";
+    "a missing formatter dir yields null" = assertEq (autoFormatter (
+      ctx // { dir = "nonexistent"; }
+    )) null;
+    "a null dir yields null" = assertEq (autoFormatter (ctx // { dir = null; })) null;
+  };
+
+  overlayModules = {
+    "a null dir discovers nothing" = assertEq (overlayModules {
+      src = fixtures;
+      dir = null;
+    }) { };
+    "a missing dir discovers nothing" = assertEq (overlays "nonexistent") { };
+    "overlays are discovered by name" = assertAttrNames (overlays "overlays") [
+      "custom"
+      "doubleApplied"
+    ];
+    "a plain overlay stays a callable overlay" =
+      let
+        overlay = (overlays "overlays").custom;
+      in
+      assertEq
+        {
+          callable = lib.isFunction overlay;
+          applied = (overlay { hello = "h"; } { }).custom;
+        }
+        {
+          callable = true;
+          applied = "h";
+        };
+    "a curried overlay is normalized to final: prev: attrs" =
+      assertEq ((overlays "overlays").doubleApplied { hello = "double-hello"; } { }).doubleApplied
+        "double-hello";
+  };
+
+  templateModules = {
+    "a null dir discovers nothing" = assertEq (templateModules (templateCtx // { dir = null; })) { };
+    "non-function templates pass through, flat and recursive" =
+      assertEq
+        {
+          flat = (templateModules templateCtx).plain;
+          recursive = (templateModules (templateCtx // { recursive = true; })).plain;
+        }
+        {
+          flat.plain = true;
+          recursive.plain = true;
+        };
+    "function templates get purr's args and nothing else" =
+      let
+        result = templateModules {
+          src = project;
+          dir = "lib";
+          purrLib = lib;
+          namespace = "ns";
+          inputs = { };
+        };
+      in
+      assertEq (result.math.add 1 2) 3;
+    "the flat scan only finds top-level templates" = assertEq (builtins.attrNames (templateModules {
+      src = project;
+      dir = "lib";
+      purrLib = lib;
+      namespace = "ns";
+      inputs = { };
+    })) [ "math" ];
+    "the recursive scan maps nested directories to their loaded leaves" =
+      let
+        result = templateModules {
+          src = project;
+          dir = "lib";
+          recursive = true;
+          purrLib = lib;
+          namespace = "ns";
+          inputs = { };
+        };
+      in
+      assertEq
+        {
+          top = result.math.add 1 2;
+          nested = result.strings.upper.upper "abc";
+        }
+        {
+          top = 3;
+          nested = "ABC";
+        };
+    "templates get the raw inputs" =
+      assertEq
+        (templateModules {
+          src = project;
+          dir = "templates";
+          purrLib = lib;
+          namespace = null;
+          inputs.nixpkgs = "np";
+        }).rust
+        {
+          description = "rust template via purr";
+          path = "np";
+        };
   };
 }
