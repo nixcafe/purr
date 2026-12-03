@@ -1,68 +1,181 @@
 # hydraJobs
 
-purr can generate a `hydraJobs` flake output for [Hydra CI](https://nixos.org/hydra/).
-Hydra evaluates `outputs.hydraJobs` (falling back to `checks`) and builds every
-derivation leaf. When enabled, purr mirrors the buildable outputs and can add custom
-jobs from a `hydraJobs/` directory.
+[Hydra](https://nixos.org/hydra/) evaluates `outputs.hydraJobs` and builds every
+derivation it finds there. purr can produce that output for you. It combines your own
+jobs from a `hydraJobs/` directory with copies of your buildable outputs,
+configurations, and images. `mkFlake` and the flake-parts module produce the same jobs.
 
 ## Enabling
 
-hydraJobs is off by default. Enable it with `hydraJobs.enable`:
+The output is off until you turn it on:
 
-```nix
-# mkFlake
+:::code-group
+```nix [mkFlake]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
   hydraJobs.enable = true;
 }
+```
 
-# flake-parts
+```nix [flake-parts]
 purr = {
   enable = true;
   src = ./.;
   hydraJobs.enable = true;
 };
 ```
+:::
+
+## How jobs are assembled
+
+```mermaid
+flowchart LR
+  dir["1. jobs from hydraJobs/"]
+  per["2. mirrored per-system outputs"]
+  cfgs["3. configurations"]
+  img["4. host images"]
+  extra["5. hydraJobs.extra"]
+  out["flake.hydraJobs"]
+
+  dir --> out
+  per --> out
+  cfgs --> out
+  img --> out
+  extra --> out
+```
+
+The sources are merged with `lib.recursiveUpdate` in this order, so a later source wins
+when two of them define the same job path:
+
+| Order | Source | Job path |
+|---|---|---|
+| 1 | `hydraJobs/<group>/<job>/default.nix` | `<group>.<system>.<job>` |
+| 2 | Mirrored per-system outputs | `<output>.<system>.<name>` |
+| 3 | Configurations | `<kind>Configurations.<system>.<name>` |
+| 4 | Host meta `images` | `images.<host>.<format>` |
+| 5 | `hydraJobs.extra` | As written |
+
+The two front-ends take per-system outputs from different places:
+
+| Front-end | Mirrored per-system outputs |
+|---|---|
+| `mkFlake` | purr's own per-system outputs, with the `outputsBuilder` result merged in |
+| flake-parts | The final `perSystem` config from `config.allSystems`, so outputs set by other flake-parts modules are included |
 
 ## Options
 
-### mkFlake
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `enable` | bool | `false` | Produce the jobs output |
+| `as` | str | `"hydraJobs"` | Name of the output |
+| `dir` | nullOr str | `null` | Jobs directory. Finds `hydraJobs/` when `null` |
+| `systems` | nullOr (listOf str) | `null` | Systems to build. `null` means all flake systems. Also filters the top-level `images` output |
+| `include` | nullOr (listOf str) | `null` | Outputs to mirror. `null` picks them automatically |
+| `extra` | attrs | `{ }` | Jobs merged last. They override everything else |
+
+With `mkFlake`, pass these as keys of the `hydraJobs` argument. With flake-parts, set
+them under `purr.hydraJobs.*`.
+
+## Mirrored outputs
+
+When `include` is `null`, purr mirrors each of the following that is not empty:
+
+| Group | Source | Job |
+|---|---|---|
+| `checks.<system>.<name>` | `checks/` | the check |
+| `packages.<system>.<name>` | `packages/` | the package |
+| `devShells.<system>.<name>` | `shells/` | the shell |
+| `legacyPackages.<system>.<name>` | `legacyPackages/` | the package |
+| `formatter.<system>` | `formatters/` | the formatter |
+| `nixosConfigurations.<system>.<host>` | `systems/` | `config.system.build.toplevel` |
+| `darwinConfigurations.<system>.<host>` | `systems/` | `system` |
+| `homeConfigurations.<system>.<user@host>` | `homes/` | `activationPackage` |
+| `images.<host>.<format>` | host meta `images` | `config.system.build.images.<format>` |
+
+* Configurations are grouped by the system purr recorded when it found them. It does not
+  evaluate nixpkgs to read `pkgs.system`.
+* Image-only hosts are missing from `nixosConfigurations`. Their images are mirrored all
+  the same.
+* `images` is added whenever it has entries, whatever `include` says.
+* `apps` are not derivations, so they are never picked automatically. Put `"apps"` in
+  `include` if you want them.
+
+### Choosing outputs
 
 ```nix
-hydraJobs = {
-  enable = true;                  # bool, default false: output hydraJobs
-  as = "builds";                  # str, default "hydraJobs": output name
-  dir = "hydraJobs";              # nullOr str, default null: auto-detects "hydraJobs"
-  systems = ["x86_64-linux"];     # nullOr [str], default null: filter CI systems
-  include = null;                 # nullOr [str], default null: auto-detect outputs
-  extra = { };                    # attrs, default {}: extra jobs, highest priority
+hydraJobs.include = [ "checks" "packages" ];                 # only these
+hydraJobs.include = [ ];                                     # no mirroring
+hydraJobs.include = [ "nixosConfigurations" "homeConfigurations" ];
+```
+
+For per-system outputs you can list `checks`, `packages`, `devShells`, `apps`,
+`legacyPackages`, and `formatter`. For configurations you can list
+`nixosConfigurations`, `darwinConfigurations`, and `homeConfigurations`. A listed name
+with no matching output is skipped.
+
+### Restricting systems
+
+```nix
+hydraJobs.systems = [ "x86_64-linux" ];
+```
+
+Directory jobs, mirrored outputs, configurations, and images for any other system are
+removed. With flake-parts, a system in this list that is not in `systems` gets
+evaluated when needed. With `mkFlake`, directory jobs and per-system outputs exist only
+for systems in `systems`.
+
+## Directory jobs
+
+Put a job at `hydraJobs/<group>/<job>/default.nix` and it becomes
+`<group>.<system>.<job>`. The file is a function of
+`{ pkgs, system, lib, inputs, namespace, ... }` and also receives the `extraArgs` keys:
+
+```
+hydraJobs/
+├── build/
+│   └── hello/default.nix      → hydraJobs.build.<system>.hello
+└── test/
+    └── unit/default.nix       → hydraJobs.test.<system>.unit
+```
+
+:::code-group
+```nix [hydraJobs/build/hello/default.nix]
+{ pkgs, ... }: pkgs.hello
+```
+
+```nix [hydraJobs/test/unit/default.nix]
+{ pkgs, system, ... }:
+if system == "x86_64-linux" then
+  pkgs.runCommand "unit-test" { } "echo pass > $out"
+else
+  null # skipped on other systems
+```
+:::
+
+If a job returns `null`, calls `throw`, or fails an `assert`, it is skipped for that
+system. Any other evaluation error still fails. A system or group with no jobs left is
+removed.
+
+## Extra jobs
+
+`extra` is merged last, so it can replace any job:
+
+```nix
+hydraJobs.extra = {
+  release.x86_64-linux.tarball = inputs.self.packages.x86_64-linux.default;
 };
 ```
 
-### flake-parts
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `purr.hydraJobs.enable` | bool | `false` | Enable the hydraJobs flake output |
-| `purr.hydraJobs.as` | str | `"hydraJobs"` | Name of the flake output carrying the jobs |
-| `purr.hydraJobs.dir` | nullOr str | `null` | Directory for custom jobs; auto-detects `hydraJobs/` |
-| `purr.hydraJobs.systems` | nullOr \[str] | `null` | Restrict CI jobs to these systems. Also filters the top-level `images` output |
-| `purr.hydraJobs.include` | nullOr \[str] | `null` | Outputs to mirror; `null` auto-detects |
-| `purr.hydraJobs.extra` | attrs | `{}` | Extra jobs merged last, can override anything |
-
 ## Renaming the output
 
-By default the jobs are exposed as `outputs.hydraJobs`, which Hydra looks for. `nix
-flake check` treats a `hydraJobs` output specially: it evaluates it with
-import-from-derivation disabled, so a host config that uses IFD can fail the check
-even when `allow-import-from-derivation` is enabled in `nix.conf`.
+`nix flake check` evaluates an output called `hydraJobs` with import-from-derivation
+turned off. A host that relies on IFD can fail the check even with
+`allow-import-from-derivation` enabled in `nix.conf`. To avoid that, give the jobs
+another name and re-export them from a small flake that Hydra evaluates:
 
-Set `hydraJobs.as = "builds"` to expose the jobs under a different output name that
-`nix flake check` does not force. A second flake can re-export them as `hydraJobs`:
-
-```nix
-# flake.nix
+:::code-group
+```nix [flake.nix]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
@@ -74,147 +187,46 @@ inputs.purr.lib.mkFlake {
 }
 ```
 
-```nix
-# hydra/flake.nix, the flake Hydra evaluates with ?dir=hydra
+```nix [hydra/flake.nix]
 {
   inputs.nix-config.url = "github:you/nix-config";
-  outputs = { self, nix-config }: {
+  outputs = { nix-config, ... }: {
     hydraJobs = nix-config.builds;
   };
 }
 ```
+:::
 
-The `builds` output is lazy, so `nix flake check` on the main flake never evaluates
-it. Point the Hydra jobset at `github:you/nix-config?dir=hydra`.
+Set the Hydra jobset to `github:you/nix-config?dir=hydra`. `builds` is lazy, so
+`nix flake check` on the main flake leaves it alone.
 
-## What gets mirrored
+:::danger[Reserved names in flake-parts]
+The flake-parts module rejects an `as` that matches one of these 16 existing outputs:
 
-When `hydraJobs.include = null` (the default), purr auto-detects the available
-outputs:
+| Group | Reserved names |
+|---|---|
+| Per-system | `apps` `checks` `devShells` `formatter` `legacyPackages` `packages` |
+| Modules | `nixosModules` `darwinModules` `homeModules` |
+| Configurations | `nixosConfigurations` `darwinConfigurations` `homeConfigurations` |
+| Other | `overlays` `templates` `images` `lib` |
 
-| Group | Source | Job |
-|-------|--------|-----|
-| `checks.<system>.<name>` | `checks/` | `checks.<system>.<name>` |
-| `packages.<system>.<name>` | `packages/` | `packages.<system>.<name>` |
-| `devShells.<system>.<name>` | `shells/` | `devShells.<system>.<name>` |
-| `legacyPackages.<system>.<name>` | `legacyPackages/` | `legacyPackages.<system>.<name>` |
-| `formatter.<system>` | `formatters/` | `formatter.<system>` |
-| `nixosConfigurations.<system>.<host>` | `systems/` | `config.system.build.toplevel` |
-| `darwinConfigurations.<system>.<host>` | `systems/` | `system` |
-| `homeConfigurations.<system>.<user@host>` | `homes/` | `activationPackage` |
-| `images.<host>.<format>` | host [meta](/meta) `images` | `config.system.build.images.<format>` |
+Evaluation then throws
+`purr.hydraJobs.as cannot be a reserved flake output name ('checks'); choose another name such as "hydraJobs"`.
+`mkFlake` does not check this and would overwrite the existing output. Use an unused
+name there as well.
+:::
 
-`apps` are not auto-mirrored because they are `{ type = "app"; program = ...; }`
-metadata rather than derivations.
+## Example
 
-Linux hosts with `images` and no `deployable = true` are excluded from
-`nixosConfigurations` and the hydraJobs config groups. Their images still appear under
-`images.<host>.<format>`. See
-[Image-only hosts](/systems-homes#image-only-hosts).
-
-In flake-parts mode, the per-system rows (`checks`, `packages`, `devShells`,
-`legacyPackages`, `formatter`) are not mirrored. flake-parts mode mirrors
-configuration outputs, images, directory jobs, and `extra`. Add anything else through
-`purr.hydraJobs.extra`.
-
-### Manual control
-
-Set `include` to mirror only selected outputs, or to `[]` to disable mirroring:
-
-```nix
-hydraJobs.include = [ "checks" "packages" ];          # only these two
-hydraJobs.include = [ ];                              # no mirroring
-hydraJobs.include = [ "checks" "nixosConfigurations" "homeConfigurations" ];
-```
-
-Valid per-system names are `checks`, `packages`, `devShells`, `apps`,
-`legacyPackages`, and `formatter`. Valid config names are `nixosConfigurations`,
-`darwinConfigurations`, and `homeConfigurations`.
-
-### Architecture filter
-
-Restrict CI jobs to specific systems:
-
-```nix
-hydraJobs.systems = [ "x86_64-linux" ];
-```
-
-## Directory jobs
-
-Custom jobs go under `hydraJobs/<group>/<job>/default.nix`. Each job is a function
-that receives `{ pkgs, system, lib, inputs, namespace, ... }` and returns a
-derivation, an attrset of derivations, or `null` to skip the job for that system:
-
-```
-hydraJobs/
-├── build/
-│   └── hello/default.nix      → hydraJobs.build.<system>.hello
-└── test/
-    └── unit/default.nix       → hydraJobs.test.<system>.unit
-```
-
-```nix
-# hydraJobs/build/hello/default.nix
-{ pkgs, system, ... }: pkgs.hello
-
-# hydraJobs/test/unit/default.nix
-{ pkgs, system, ... }:
-if system == "x86_64-linux" then
-  pkgs.runCommand "unit-test" { } "echo pass > $out"
-else
-  null   # skip this job on other systems
-```
-
-### Extra jobs
-
-Add jobs at the top level with `extra`. This has the highest priority and can
-override anything:
-
-```nix
-hydraJobs.extra = {
-  ci.gitStatus = {
-    "x86_64-linux".check = pkgs.runCommand "git-check" { } "true";
-  };
-};
-```
-
-## Example output
-
-With `hydraJobs.enable = true`, a mkFlake project with packages, a NixOS host, and
-home configs produces:
+Take a project with a `build/hello` job, a package, a check, a NixOS host that builds an
+image, and a linked home. Its jobs are:
 
 ```
 hydraJobs
-├── build.x86_64-linux.hello         # directory job
-├── checks.x86_64-linux.good         # mirrored from checks/
-├── packages.x86_64-linux.hello      # mirrored from packages/
-├── homeConfigurations.x86_64-linux."alice@server"   # activationPackage
-├── images.server.iso                # meta images
-├── nixosConfigurations.x86_64-linux.server # toplevel
-└── test.x86_64-linux.unit           # directory job
+├── build.x86_64-linux.hello                          # hydraJobs/ directory
+├── checks.x86_64-linux.lint                          # mirrored
+├── packages.x86_64-linux.known-hosts                 # mirrored
+├── nixosConfigurations.x86_64-linux.server           # toplevel
+├── homeConfigurations.x86_64-linux."alice@server"    # activationPackage
+└── images.server.iso                                 # host meta images
 ```
-
-## The `images` output
-
-`images` is a host meta key for Linux hosts. Declare the formats in
-[host meta](/meta) and purr exposes them as `images.<host>.<format>`, whether or not
-hydraJobs is enabled:
-
-```nix
-# systems/x86_64-linux/server/meta.nix
-{
-  images = [ "iso" "qemu" ];
-}
-```
-
-```bash
-nix build .#images.server.iso
-```
-
-A Linux host with `images` is image-only by default and is excluded from
-`nixosConfigurations` and the hydraJobs config groups. Set `deployable = true` to
-expose it as a configuration as well. See
-[Image-only hosts](/systems-homes#image-only-hosts).
-
-The same declarations feed `hydraJobs.images.<host>.<format>` when hydraJobs is
-enabled. See [Systems & Homes](/systems-homes) for the available formats.

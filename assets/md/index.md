@@ -1,31 +1,52 @@
 # purr
 
-purr builds a Nix flake from the files in your project. It discovers modules, packages,
-systems, homes, and the other outputs from the directory layout, so you do not have to
-wire them together by hand.
+purr reads your project directory and turns it into flake outputs. Put a module under
+`modules/`, a package under `packages/`, or a host under `systems/`, and it shows up in
+the flake without being listed anywhere.
 
-purr depends on `nixpkgs-lib`. The standalone API is a single `mkFlake` call, and the
-flake-parts module exposes the same discovery.
+## How it fits together
+
+Both front-ends call `evalProject` with the same arguments. Its result is lazy. nixpkgs
+is not imported and no system or home is evaluated until something reads an output
+that needs it.
+
+```mermaid
+flowchart TD
+  src["project directory (src)"]
+  eval["evalProject, lazy"]
+  mk["lib.mkFlake"]
+  fp["flakeModules.default"]
+  out["flake outputs"]
+
+  src --> eval
+  eval --> mk
+  eval --> fp
+  mk --> out
+  fp --> out
+```
+
+`mkFlake` loops over the systems itself and hands back the whole `outputs` attrset. The
+flake-parts module evaluates the project once and leaves the per-system loop to
+flake-parts' `perSystem`. The two front-ends are covered in
+[flake-parts Integration](/flake-parts) and [mkFlake Usage](/mkflake).
 
 ## Quick start
 
-Start from a template:
+To start a new flake, use one of the templates:
 
 ```bash
-# Standalone (mkFlake)
-nix flake init -t github:nixcafe/purr
-
-# With flake-parts
-nix flake init -t github:nixcafe/purr#flake-parts
+nix flake init -t github:nixcafe/purr               # standalone mkFlake
+nix flake init -t github:nixcafe/purr#flake-parts   # flake-parts module
 ```
 
-Or add purr to an existing flake:
+To add purr to a flake you already have:
 
-```nix
+:::code-group
+```nix [mkFlake]
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    purr.url = "https://flakehub.com/f/nixcafe/purr/0.1.*.tar.gz";
+    purr.url = "github:nixcafe/purr";
   };
 
   outputs = inputs:
@@ -37,106 +58,124 @@ Or add purr to an existing flake:
 }
 ```
 
+```nix [flake-parts]
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-parts.url = "github:hercules-ci/flake-parts";
+    purr.url = "github:nixcafe/purr";
+  };
+
+  outputs = inputs:
+    inputs.flake-parts.lib.mkFlake { inherit inputs; } {
+      imports = [ inputs.purr.flakeModules.default ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      purr = {
+        enable = true;
+        src = ./.;
+        namespace = "myproject";
+      };
+    };
+}
+```
+:::
+
+FlakeHub hosts purr too, at `https://flakehub.com/f/nixcafe/purr/0.1.*.tar.gz`.
+
 ## What purr discovers
 
-`src` is scanned for these directories:
+None of these directories are required. purr looks for each one under `src` and skips
+the ones that are missing.
 
-```
-.
-├── flake.nix
-├── modules/              → nixosModules, darwinModules, homeModules
-├── packages/             → packages.<system>.* (also registered into pkgs.*)
-├── legacyPackages/       → legacyPackages.<system>.*
-├── shells/               → devShells.<system>.*
-├── checks/               → checks.<system>.*
-├── apps/                 → apps.<system>.*
-├── overlays/             → overlays.*
-├── templates/            → templates.*
-├── formatters/           → formatter.<system>
-├── hydraJobs/            → hydraJobs.* (when enabled)
-├── lib/                  → lib.<namespace>.*
-├── systems/              → nixosConfigurations, darwinConfigurations
-└── homes/                → homeConfigurations
-```
+| Directory | Flake output | Notes |
+|---|---|---|
+| `modules/` | `nixosModules`, `darwinModules`, `homeModules` | One flat key per top-level directory |
+| `packages/` | `packages.<system>.*` | Also available as `pkgs.<name>` |
+| `legacyPackages/` | `legacyPackages.<system>.*` | Kept out of `pkgs` |
+| `shells/` | `devShells.<system>.*` | `devShells/` is tried next |
+| `checks/` | `checks.<system>.*` | |
+| `apps/` | `apps.<system>.*` | |
+| `overlays/` | `overlays.*` | Added to every `pkgs` purr builds |
+| `templates/` | `templates.*` | |
+| `formatters/` | `formatter.<system>` | `formatter/` is tried next |
+| `hydraJobs/` | `hydraJobs.*` | Needs `hydraJobs.enable` |
+| `lib/` | `lib.<namespace>.*` | Merged into `lib` for every module |
+| `systems/` | `nixosConfigurations`, `darwinConfigurations`, `images` | `hosts/` is tried next |
+| `homes/` | `homeConfigurations` | Linked to the host named in `<user>@<host>` |
 
-## Modules
+[Directory Structure](/directory-structure) has the full tree and the settings that
+change these names.
 
-Modules under `modules/` are exposed by their subdirectory path:
+## Module exports
 
-```
-modules/
-├── nixos/services/openssh/default.nix  → nixosModules.services.openssh
-├── darwin/system/defaults/default.nix  → darwinModules.system.defaults
-├── home/programs/git/default.nix       → homeModules.programs.git
-└── shared/users/default.nix            → merged into nixos + darwin
-```
+Each directory directly under `modules/<type>/` is one export. Every `default.nix` inside
+it, at any depth, belongs to that export:
 
-The default `moduleTypes` maps `nixos/` and `shared/` to `nixosModules`, `darwin/` and
-`shared/` to `darwinModules`, and `home/` to `homeModules`. See
-[Module System](/modules) for the mappings and customisation.
+:::file-tree
+* +modules
+  * +nixos
+    * +net → nixosModules.net
+      * default.nix
+      * +vpn
+        * default.nix → grouped into nixosModules.net
+    * +common
+      * default.nix → nixosModules.common
+  * +shared
+    * +common
+      * default.nix → also in nixosModules.common and darwinModules.common
+  * +home
+    * +git
+      * default.nix → homeModules.git
+:::
 
-## Namespaces
+purr also generates a `default` export per module kind that imports all the others.
+Each export has a fixed `key`. If two imports lead to the same module, it is evaluated
+once, and `disabledModules` can remove it by that key. Details are in
+[Module System](/modules).
 
-When `namespace` is set, purr passes it to every discovered module and exports the
-project lib under `lib.<namespace>`:
+## Namespaces and the project lib
 
-```nix
+If you set `namespace`, discovered modules get it as an argument. The files under
+`lib/` are merged into `lib` under that same name:
+
+:::code-group
+```nix [modules/nixos/net/default.nix]
 { config, lib, namespace, ... }:
 let
-  cfg = config.${namespace}.my-module;
+  cfg = config.${namespace}.net;
 in
 {
-  options.${namespace}.my-module.enable = lib.mkEnableOption "my module";
-  config = lib.mkIf cfg.enable { /* ... */ };
+  options.${namespace}.net.enable = lib.mkEnableOption "network defaults";
+  config = lib.mkIf cfg.enable {
+    networking.firewall.allowedTCPPorts = lib.${namespace}.ports.web;
+  };
 }
 ```
 
-## Shared lib
-
-A `lib/` directory is available as `lib.<namespace>.*` in every module, package,
-shell, and check:
-
-```nix
-# lib/default.nix
-{ lib, inputs, namespace }:
+```nix [lib/ports/default.nix]
+{ lib, namespace, ... }:
 {
-  keys = import ./keys.nix { inherit lib inputs namespace; };
-  utils = import ./utils.nix { inherit lib inputs namespace; };
+  web = [ 80 443 ];
 }
 ```
+:::
 
-Access the functions with `lib.<namespace>.keys`, `lib.<namespace>.utils`, and so on.
+Other flakes can use this lib through the `lib.<namespace>` output.
 
-## Systems and homes
+## Explore the guide
 
-Systems and homes use the `<arch>-<format>/<name>` layout:
+[flake-parts Integration](/flake-parts): Import \`flakeModules.default\` and set \`purr.\*\`. Covers \`perSystem\` pkgs and how \`flake.\*\` outputs merge.
 
-```
-systems/
-├── x86_64-linux/server/default.nix    → nixosConfigurations.server
-└── aarch64-darwin/macbook/default.nix → darwinConfigurations.macbook
+[mkFlake Usage](/mkflake): The standalone builder: its parameters, per-host inputs, and when each per-system output appears.
 
-homes/
-└── x86_64-linux/alice@server/default.nix  → homeConfigurations."alice@server"
-```
+[Module System](/modules): How exports are named and keyed, what the \`default\` bundle holds, and how to disable a module.
 
-A home named `<user>@<host>` is linked to the matching host when home-manager is
-available. See [Systems & Homes](/systems-homes) and [Host Meta](/meta).
+[Directory Structure](/directory-structure): Where purr looks for each output and how to point it at another directory.
 
-## hydraJobs
+[Systems & Homes](/systems-homes): NixOS and nix-darwin hosts, linking Home Manager users, and \`purr.users.\<user>.homeConfig\`.
 
-When enabled, `hydraJobs` mirrors buildable outputs and adds jobs from a `hydraJobs/`
-directory. See [hydraJobs](/hydrajobs).
+[Host Meta](/meta): Per-host data from \`meta.nix\` and \`hosts.\<name>.meta\`. Sets images, deployability, and input roles.
 
-## Integration modes
+[hydraJobs](/hydrajobs): Jobs from \`hydraJobs/\`, mirrored outputs, configurations, images, and renaming the output.
 
-* [flake-parts](/flake-parts): import `inputs.purr.flakeModules.default`.
-* [mkFlake](/mkflake): call `inputs.purr.lib.mkFlake` without flake-parts.
-
-## Project layout
-
-See [Directory Structure](/directory-structure) for the full layout.
-
-## API reference
-
-The library exports 43 functions. See [API Reference](/api).
+[API Reference](/api): Every export of \`inputs.purr.lib\`, grouped by source file.

@@ -2,12 +2,12 @@
 
 Nix flake framework based on directory layout, namespaces, and modules
 
-- [purr](/index): Nix flake framework based on directory layout, namespaces, and modules
-- [flake-parts Integration](/flake-parts): Using purr as a flake-parts module
-- [mkFlake Usage](/mkflake): Using purr standalone with mkFlake
-- [Module System](/modules): Module discovery, namespace support, and custom lib
-- [Directory Structure](/directory-structure): Directory layout discovered by purr
-- [Systems & Homes](/systems-homes): Discover NixOS/darwin systems and home-manager homes
-- [Host Meta](/meta): Per-host metadata exposed as `purr.meta`
-- [hydraJobs](/hydrajobs): Hydra CI job sets built from flake outputs and a jobs directory
-- [API Reference](/api): purr library API reference
+- [purr](/index.md): Nix flake framework based on directory layout, namespaces, and modules
+- [flake-parts Integration](/flake-parts.md): Using purr as a flake-parts module
+- [mkFlake Usage](/mkflake.md): Using purr standalone with mkFlake
+- [Module System](/modules.md): Flat module exports, stable keys, the default bundle, namespaces, and the project lib
+- [Directory Structure](/directory-structure.md): Directory layout discovered by purr
+- [Systems & Homes](/systems-homes.md): NixOS and nix-darwin hosts, Home Manager homes, and the homeConfig bridge
+- [Host Meta](/meta.md): Static per-host metadata, images, deployability, and input roles
+- [hydraJobs](/hydrajobs.md): Hydra CI job sets built from flake outputs and a jobs directory
+- [API Reference](/api.md): Every export of inputs.purr.lib

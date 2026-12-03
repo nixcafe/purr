@@ -1,125 +1,278 @@
 # Systems & Homes
 
-purr discovers NixOS and darwin systems from `<arch>-<format>/<name>` and
-home-manager homes from `<arch>-<format>/<user>@<host>`. Only the `linux` and `darwin`
-formats are supported.
+Hosts live at `<arch>-<format>/<name>` and become NixOS or nix-darwin configurations.
+Home Manager homes live at `<arch>-<format>/<user>@<host>`. If `<host>` is one of the
+discovered systems, the home is added to that host through Home Manager's NixOS or
+Darwin module. A home is also built on its own as a `homeConfigurations` entry whenever
+a Home Manager input resolves for it.
 
-## Directory layout
+## Layout
 
 ```
 src/
-├── systems/                          # auto-detect: "systems", "hosts"
+├── systems/                           # or hosts/
 │   ├── x86_64-linux/
-│   │   ├── server/default.nix        # → nixosConfigurations.server
-│   │   └── laptop/default.nix        # → nixosConfigurations.laptop
+│   │   ├── server/default.nix         → nixosConfigurations.server
+│   │   └── server/meta.nix            optional host meta
 │   └── aarch64-darwin/
-│       └── macbook/default.nix       # → darwinConfigurations.macbook
-│
-├── homes/                            # auto-detect: "homes"
-│   ├── x86_64-linux/
-│   │   ├── alice@server/default.nix  # → homeConfigurations."alice@server"
-│   │   └── bob@server/default.nix    # → homeConfigurations."bob@server"
-│   └── aarch64-darwin/
-│       └── alice@macbook/default.nix # → homeConfigurations."alice@macbook"
+│       └── macbook/default.nix        → darwinConfigurations.macbook
+└── homes/
+    ├── x86_64-linux/
+    │   ├── alice@server/default.nix   → homeConfigurations."alice@server"
+    │   └── bob@server/default.nix     → homeConfigurations."bob@server"
+    └── aarch64-darwin/
+        └── alice@macbook/default.nix  → homeConfigurations."alice@macbook"
 ```
 
-## Output mapping
-
-| Format in directory name | Flake output key | Builder |
+| Format | Output | Builder |
 |---|---|---|
-| `linux` | `nixosConfigurations.<name>` | `nixosSystem` |
-| `darwin` | `darwinConfigurations.<name>` | `darwinSystem` |
+| `linux` | `nixosConfigurations.<name>` | `lib.nixosSystem` from the host's `nixpkgs` role |
+| `darwin` | `darwinConfigurations.<name>` | `lib.darwinSystem` from the host's `nix-darwin` role |
 
-## Home auto-linking
+If a darwin host cannot resolve a `nix-darwin` (or `darwin`) input, evaluation throws.
+The message tells you to add the input or set `meta.roles.nix-darwin`.
 
-Homes named `<user>@<host>` are linked to the matching system. When `home-manager`
-(or `homeManager`) is available as an input, building `nixosConfigurations.server`
-includes every home with the `@server` suffix:
+## Meta, roles, and the Home Manager bridge
 
-```nix
-# homes/x86_64-linux/alice@server/default.nix
-{ pkgs, ... }: {
-  home.packages = [ pkgs.neovim ];
-  programs.git.enable = true;
-}
+```mermaid
+flowchart TD
+  meta["meta and roles"]
+  host["host: server"]
+  home["home: alice@server"]
+  bridge["Home Manager bridge"]
+  sys["nixosConfigurations.server"]
+  standalone["homeConfigurations"]
+
+  meta --> sys
+  host --> sys
+  home --> bridge
+  bridge --> sys
+  meta --> standalone
+  home --> standalone
 ```
 
-The home is added through `home-manager.users.alice` in the host's NixOS
-configuration. For every linked home, purr also:
+In the diagram, the host is `systems/x86_64-linux/server` and the home is
+`homes/x86_64-linux/alice@server`. The home is linked into the host and also built on its
+own as `homeConfigurations."alice@server"`.
 
-* sets `home-manager.useGlobalPkgs` and `home-manager.useUserPackages` to
-  `mkDefault true`
-* creates `users.users.<name>` (`isNormalUser = mkDefault true`) for non-root users on
-  Linux hosts
-* passes the username as `_module.args.user` and injects `home.username` and
-  `home.homeDirectory` as defaults
+purr reads host meta from files and flake-level settings before it evaluates any
+system. A host's roles and linked homes are known without looking at its configuration.
+[Host Meta](/meta) covers this in detail.
 
-## Building images
+## What a host imports
 
-purr does not use special format directories such as `x86_64-iso`. nixpkgs 25.05 and
-later imports `image/images.nix` by default, so every NixOS configuration exposes
-`system.build.images`. Put the system under `systems/<arch>-linux/` and build an image
-from it:
+Each host is evaluated with these modules, in this order:
 
-```bash
-# ISO image
-nix build .#nixosConfigurations.server.config.system.build.images.iso
+| # | Module | Purpose |
+|---|---|---|
+| 1 | `networking.hostName = mkDefault <name>` | Only when `autoInject = true` |
+| 2 | `nixpkgs.config` and `nixpkgs.overlays` | `nixpkgsConfig` and the shared overlays, at default priority |
+| 3 | `purrUsersOptionModule` | Declares `purr.users.<user>.homeConfig` |
+| 4 | Unlinked-users check | Warns when `purr.users.<user>` has no linked home |
+| 5 | `extraModules.<kind>` and the `default` bundle | All discovered modules of that kind |
+| 6 | `systems/<arch>-<format>/<name>/default.nix` | The host's own module |
+| 7 | Home Manager bridge | Only if the host has at least one linked home |
 
-# QEMU qcow2 image (EFI)
-nix build .#nixosConfigurations.server.config.system.build.images.qemu-efi
+purr sets `nixpkgs.config` and `nixpkgs.overlays` at default priority, not at
+`mkDefault`. If the host sets `nixpkgs.config` too, the two are deep-merged. Overlays
+from the host are appended after purr's. To replace either one, use `lib.mkForce`.
 
-# Raw disk image
-nix build .#nixosConfigurations.server.config.system.build.images.raw
+## Linking homes
 
-# DigitalOcean image
-nix build .#nixosConfigurations.server.config.system.build.images.digital-ocean
+The home `<user>@<host>` links to the discovered system called `<host>`. The two do not
+need to be in the same `<arch>-<format>` directory. The host also needs a Home Manager
+input, from one of these:
 
-# Amazon EC2 AMI
-nix build .#nixosConfigurations.server.config.system.build.images.amazon
-```
+* `meta.roles.home-manager`, naming a key in the effective inputs.
+* A `home-manager` (or `homeManager`) key in the effective inputs.
 
-### Short `images.<host>.<format>` output
-
-Declare the formats for a Linux host in its [host meta](/meta), either in `meta.nix`
-or in `hosts.<name>.meta`. purr then exposes a top-level
-`images.<host>.<format>` output:
+A host with `roles.home-manager` in its meta links its homes even if the flake has no
+default `home-manager` input. If the role names an input that does not exist, purr
+throws.
 
 ```nix
 # systems/x86_64-linux/server/meta.nix
 {
-  images = [ "iso" "qemu" ];
+  roles.home-manager = "home-manager-stable";
 }
 ```
 
-```bash
-nix build .#images.server.iso
-nix build .#images.server.qemu
-```
+### What the bridge adds
 
-This output exists whether or not hydraJobs is enabled. When `hydraJobs.systems` is
-set, it also filters the `images` output. When hydraJobs is enabled, the same
-declarations are mirrored as `hydraJobs.images.<host>.<format>`.
+`mkHomeManagerBridge` adds the following to a host with linked homes:
 
-### Image-only hosts
+1. `purrUsersOptionModule`, a second time. It has a key, so the module system drops the
+   copy every host already imports.
+2. Home Manager's `nixosModules.home-manager` or `darwinModules.home-manager`.
+3. `home-manager.useGlobalPkgs` and `home-manager.useUserPackages`, both set to
+   `mkDefault true`.
+4. `home-manager.extraSpecialArgs`, containing `extraArgs`, `inputs`, `namespace`,
+   `system`, `host`, and `purr`.
+5. `home-manager.users.<user>.imports`, in this order: `extraModules.home` and
+   `homeModules.default`, then `purr.users.<user>.homeConfig`, then `_module.args.user`
+   with `mkDefault` values for `home.username` and `home.homeDirectory`, then the home's
+   `default.nix`.
+6. On Linux, `users.users.<user>.isNormalUser = mkDefault true` for each linked user
+   other than root.
 
-On Linux, a host that declares `images` in its meta is an image-only recipe by default.
-It is excluded from `nixosConfigurations` and `darwinConfigurations`, and from the
-hydraJobs config groups. Its `system.build.toplevel` is never evaluated, so it cannot
-be deployed with `nixos-rebuild`. Use this for hosts such as installer ISOs that have
-no root file system:
+## `purr.users.<user>.homeConfig`
+
+All NixOS and nix-darwin hosts declare `purr.users`, with or without Home Manager. Any
+module on the host can pass a Home Manager module to a linked user:
 
 ```nix
-# systems/x86_64-linux/installer/meta.nix
+# modules/nixos/desktop/default.nix
+{ config, lib, pkgs, ... }:
 {
-  images = [ "iso" ];
+  purr.users.alice.homeConfig = {
+    home.packages = [ pkgs.firefox ];
+    programs.git.enable = true;
+  };
 }
 ```
 
-`installer` does not appear in `nixosConfigurations`, but
-`nix build .#images.installer.iso` works. Meta is read from `meta.nix` before nixpkgs
-or home-manager is evaluated, and the image derivations stay lazy.
+`homeConfig` has the type `types.deferredModule`. Whatever you put there is treated like
+one more entry in the `imports` of the Home Manager evaluation:
 
-To keep a host deployable and build images from it, set `deployable = true`:
+:::code-group
+```nix [Several definitions]
+# modules/nixos/git/default.nix
+{ purr.users.alice.homeConfig.programs.git.enable = true; }
+
+# modules/nixos/shell/default.nix
+{ purr.users.alice.homeConfig.programs.zsh.enable = true; }
+```
+
+```nix [Function form]
+{
+  # Receives Home Manager's module arguments, including osConfig.
+  purr.users.alice.homeConfig = { pkgs, osConfig, ... }: {
+    home.packages = [ pkgs.htop ];
+    home.sessionVariables.HOST = osConfig.networking.hostName;
+  };
+}
+```
+
+```nix [imports and mkIf]
+{ config, lib, ... }:
+{
+  purr.users.alice.homeConfig = {
+    imports = [ ./alice-desktop.nix ];
+    programs.kitty.enable = lib.mkIf config.services.xserver.enable true;
+    home.sessionVariables.EDITOR = lib.mkDefault "nvim";
+  };
+}
+```
+:::
+
+* `lib.mkDefault` and `lib.mkForce` inside `homeConfig` act on Home Manager options. They
+  are weighed against the home's own `default.nix` in the normal way.
+* Plain values from `homeConfig` and from the home module have the same priority. If
+  both set an option that cannot merge, you get a conflict. Wrap one of them in
+  `lib.mkDefault`.
+* The order of entries in `home-manager.users.<user>.imports` has no effect on priority.
+
+:::warning[Unlinked users]
+If a host sets `purr.users.<user>` and `<user>` has no linked home on that host, purr
+adds this to `warnings`:
+`purr.users.<user> is configured on host '<host>', but no matching home was linked for '<user>'; its homeConfig is ignored`.
+:::
+
+## Standalone and bridged homes
+
+One `homes/<arch>-<format>/<user>@<host>/default.nix` may be evaluated twice. Once as
+`homeConfigurations."<user>@<host>"`, and once inside the host if it is linked. The
+arguments are not the same in both cases:
+
+| | Standalone home | Bridged home |
+|---|---|---|
+| Built by | `homeManagerConfiguration` | Home Manager's NixOS or Darwin module |
+| `pkgs` | nixpkgs from the host's `nixpkgs` role, with purr's config and overlays | The host's `pkgs`, as long as `useGlobalPkgs` is `true` |
+| `lib` argument | The flake-wide merged lib, with `lib.hm` | Home Manager's own `lib` |
+| `purr.lib` | Merged lib with `lib.hm`, based on the host's `nixpkgs` role | Same |
+| `purr.meta` | `user`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system` | The same keys except `user` |
+| `purr.systemMeta` | Full meta of the host in `<user>@<host>`, or `null` | Full meta of the host |
+| `purr.systemMetas` | Meta of every host | Meta of every host |
+| `user` | `extraSpecialArgs` | `_module.args.user` |
+| `home.username`, `home.homeDirectory` | `mkDefault`, only with `autoInject` | Always `mkDefault` |
+
+:::info[Portable home modules]
+A bridged home gets `user` from `_module.args`, which is part of the configuration being
+evaluated. You can use it in option values. You cannot use it in `imports` or in a
+top-level `assert`, because those run before `config` exists. If a module has to work
+in both kinds of home, read `user` only inside option values, or use
+`config.home.username`.
+:::
+
+purr does not pass `lib` to bridged homes. Home Manager evaluates them with
+`types.submoduleWith`, and overriding `lib` there loses `lib.hm`. Use `purr.lib` to get
+the project lib. It works in both kinds of home:
+
+```nix
+# homes/x86_64-linux/alice@server/default.nix
+{ pkgs, purr, ... }:
+{
+  home.packages = [ pkgs.neovim ];
+  home.file.".hosts".text = purr.lib.myproject.keys.generate [ ];
+  programs.git.enable = purr.systemMeta != null;
+}
+```
+
+## `purr` metadata
+
+### System modules
+
+| Field | Description |
+|---|---|
+| `purr.meta` | The host's merged meta: auto keys, `images`, `deployable`, `roles`, and your own keys. See [Host Meta](/meta) |
+| `purr.systemMetas` | `{ <host> = meta; }` for every discovered host, this one included |
+
+```nix
+# systems/x86_64-linux/server/default.nix
+{ purr, ... }:
+{
+  nixpkgs.hostPlatform = purr.meta.system;           # "x86_64-linux"
+  services.nginx.enable = purr.meta.tier == "prod";  # custom meta key
+  networking.extraHosts =
+    "${purr.systemMetas.workstation.ip} workstation";  # custom key of another host
+}
+```
+
+### Home modules
+
+| Field | Description |
+|---|---|
+| `purr.meta` | Home meta, as in the table above |
+| `purr.systemMeta` | Merged meta of the host in `<user>@<host>`. `null` if no such host exists |
+| `purr.systemMetas` | The same map that system modules get |
+| `purr.lib` | The merged project lib, with `lib.hm` |
+
+Reading `purr.systemMetas.<other>` does not evaluate that host's configuration.
+
+## Auto-injection
+
+| Context | Injected with `mkDefault` | Controlled by |
+|---|---|---|
+| Every host | `networking.hostName = <name>` | `autoInject` |
+| Standalone homes | `home.username`, `home.homeDirectory` | `autoInject` |
+| Bridged homes | `home.username`, `home.homeDirectory`, `_module.args.user` | Always |
+| Linux hosts with linked homes | `users.users.<user>.isNormalUser = true` (non-root) | Always |
+
+`home.homeDirectory` is `/home/<user>` on Linux and `/Users/<user>` on Darwin. The `root`
+user gets `/root` on Linux and `/var/root` on Darwin, which is where each system keeps
+root's home. This applies to standalone and bridged homes, so
+`homes/<arch>-<format>/root@<host>` works without setting `home.homeDirectory` yourself.
+
+## Building images
+
+On nixpkgs 25.05 and later, every NixOS configuration has `system.build.images`:
+
+```bash
+nix build .#nixosConfigurations.server.config.system.build.images.iso
+nix build .#nixosConfigurations.server.config.system.build.images.qemu-efi
+```
+
+List formats in the host's meta and they also appear under a short top-level output:
 
 ```nix
 # systems/x86_64-linux/server/meta.nix
@@ -129,14 +282,28 @@ To keep a host deployable and build images from it, set `deployable = true`:
 }
 ```
 
-`deployable` is a host meta key, not a system option. A host is deployable by default
-when `images` is empty, or when the host is darwin. On Linux, declaring `images`
-without `deployable = true` makes the host image-only.
+```bash
+nix build .#images.server.iso
+```
 
-### Available image formats
+### Image-only hosts
 
-These formats come from nixpkgs `image/images.nix`:
+A Linux host with `images` and without `deployable = true` only produces images. It does
+not appear in `nixosConfigurations` or in the hydraJobs configuration groups, and its
+`system.build.toplevel` is never evaluated. Installer ISOs, which have no root file
+system, are the typical case:
 
+```nix
+# systems/x86_64-linux/installer/meta.nix
+{ images = [ "iso" ]; }
+```
+
+Here `nix build .#images.installer.iso` builds, and `nixosConfigurations` has no
+`installer`. Darwin hosts are deployable by default.
+
+If `hydraJobs.systems` is set, it also filters the top-level `images` output.
+
+:::details[Image formats from nixpkgs image/images.nix]
 | Format key | Image type | Format key | Image type |
 |---|---|---|---|
 | `iso` | Bootable ISO 9660 | `proxmox` | Proxmox VE image |
@@ -152,146 +319,26 @@ These formats come from nixpkgs `image/images.nix`:
 | `hyperv` | Hyper-V VHDX | `openstack` | OpenStack image |
 | `linode` | Linode image | `openstack-zfs` | OpenStack image with ZFS |
 | `kexec` | Netboot kexec image | `sd-card` | Raspberry Pi / SD card |
+:::
 
-### Different configs for different images
+## Directory options
 
-Put multiple systems under `systems/x86_64-linux/` with different names. A minimal
-installer config is a good candidate for an image-only host:
-
-```
-systems/x86_64-linux/
-  ├── production/default.nix   # full server
-  └── installer/default.nix    # minimal ISO config
-```
-
-```nix
-# systems/x86_64-linux/installer/meta.nix
-{
-  images = [ "iso" ];
-}
-```
-
-Then build:
-
-```bash
-nix build .#images.installer.iso
-```
-
-## Namespace bridge (system to home config)
-
-On a host with linked homes, purr defines the option `purr.users`. Setting
-`purr.users.<name>.homeConfig` from any NixOS module forwards that config to
-`home-manager.users.<name>`. The option exists whether or not a `namespace` is set:
-
-```nix
-# systems/x86_64-linux/server/default.nix
-{ config, pkgs, lib, purr, ... }:
-{
-  networking.hostName = purr.meta.name;
-
-  purr.users.alice.homeConfig = {
-    home.packages = [ pkgs.cowsay ];
-    programs.git.userName = "Alice";
-  };
-}
-```
-
-Keys inside `homeConfig` map directly to home-manager option paths
-(`home.packages`, `programs.*`, `services.*`, and so on). The bridge config is
-forwarded as a normal-priority home-manager module. If both the bridge and the home
-module set the same non-mergeable option at normal priority, the module system reports
-a conflict. Use `lib.mkDefault` on one side when the home module should be able to
-override a bridge value.
-
-The bridge is added before the home module in the import list. Import order does not
-change option priority.
-
-## `purr` metadata
-
-Each system and home module receives a `purr` attrset with metadata about the current
-configuration. It is passed through `specialArgs` for systems and `extraSpecialArgs`
-for homes.
-
-### System modules (`specialArgs.purr`)
-
-| Field | Example | Description |
-|---|---|---|
-| `meta` | see [Host Meta](/meta) | Merged host metadata: `name`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system`, `homes`, `images`, `deployable`, `roles`, plus custom keys |
-| `systemMetas` | `{ server = {...}; workstation = {...}; }` | Registry of every discovered host's merged meta, keyed by host name, including the current host |
-
-### Home modules (`extraSpecialArgs.purr`)
-
-| Field | Example | Description |
-|---|---|---|
-| `meta` | `{ user = "alice"; host = "server"; ... }` | Standalone homes: home metadata (`user`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system`). Bridged homes: the host's merged meta, as described in [Host Meta](/meta) |
-| `systemMeta` | see [Host Meta](/meta) | Merged meta of the system named by the home's host, or `null` when no matching system exists. In a bridged home this is the same host meta passed as `meta` |
-| `systemMetas` | `{ server = {...}; ... }` | The same host registry that systems receive |
-| `lib` | `{ hm = {...}; ... }` | The merged namespace lib with home-manager's `lib.hm` extension, also available as `lib` for standalone homes |
-
-Bridged homes receive the host's merged meta as `purr.meta`, so `purr.meta.user` is
-not set there. Use the `user` module argument in home modules that run both
-standalone and bridged.
-
-`purr.lib` is the merged namespace lib with `lib.hm` re-added. It is available in
-both standalone and bridged homes, so `purr.lib.<namespace>.xxx` works from any home
-module. Bridged homes keep home-manager's own evaluation lib and do not receive a
-`lib` override. Standalone homes also receive their evaluation lib as `lib`;
-`purr.lib` follows the home's resolved nixpkgs role.
-
-### Usage
-
-```nix
-# systems/x86_64-linux/server/default.nix
-{ config, pkgs, lib, purr, ... }:
-{
-  networking.hostName = purr.meta.name;              # "server"
-  nixpkgs.hostPlatform = purr.meta.archFormat;       # "x86_64-linux"
-  services.foo.enable = purr.meta.tier == "prod";    # custom meta key
-  services.bar.enable = purr.systemMetas.workstation.tier == "dev";
-}
-```
-
-```nix
-# homes/x86_64-linux/alice@server/default.nix
-{ pkgs, lib, purr, ... }:
-{
-  home.packages = [ pkgs.neovim ];
-  # systemMeta is the meta of "server", or null when not linked to a system
-  programs.git.enable = purr.systemMeta != null;
-}
-```
-
-## Auto-injection
-
-By default (`autoInject = true`), purr injects basic configuration with
-`lib.mkDefault`, so user modules can override it:
-
-| Context | Injected config |
-|---|---|
-| System config | `networking.hostName = <purr.meta.name>` |
-| Home config (linux) | `home.username`, `home.homeDirectory = "/home/<user>"` |
-| Home config (darwin) | `home.username`, `home.homeDirectory = "/Users/<user>"` |
-
-Disable the defaults with `autoInject = false`.
-
-## Usage in mkFlake
-
-```nix
+:::code-group
+```nix [mkFlake]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
-  systemsDir = "systems";   # or "hosts", or null to auto-detect
+  systemsDir = "hosts";
   homesDir = "homes";
 }
 ```
 
-## Usage in flake-parts
-
-```nix
+```nix [flake-parts]
 purr = {
   enable = true;
   src = ./.;
-  systemsDir = "systems";
+  systemsDir = "hosts";
   homesDir = "homes";
 };
 ```
+:::

@@ -4,45 +4,68 @@ Nix flake framework based on directory layout, namespaces, and modules
 
 <!--
 Sitemap:
-- [purr](/index): Nix flake framework based on directory layout, namespaces, and modules
-- [flake-parts Integration](/flake-parts): Using purr as a flake-parts module
-- [mkFlake Usage](/mkflake): Using purr standalone with mkFlake
-- [Module System](/modules): Module discovery, namespace support, and custom lib
-- [Directory Structure](/directory-structure): Directory layout discovered by purr
-- [Systems & Homes](/systems-homes): Discover NixOS/darwin systems and home-manager homes
-- [Host Meta](/meta): Per-host metadata exposed as `purr.meta`
-- [hydraJobs](/hydrajobs): Hydra CI job sets built from flake outputs and a jobs directory
-- [API Reference](/api): purr library API reference
+- [purr](/index.md): Nix flake framework based on directory layout, namespaces, and modules
+- [flake-parts Integration](/flake-parts.md): Using purr as a flake-parts module
+- [mkFlake Usage](/mkflake.md): Using purr standalone with mkFlake
+- [Module System](/modules.md): Flat module exports, stable keys, the default bundle, namespaces, and the project lib
+- [Directory Structure](/directory-structure.md): Directory layout discovered by purr
+- [Systems & Homes](/systems-homes.md): NixOS and nix-darwin hosts, Home Manager homes, and the homeConfig bridge
+- [Host Meta](/meta.md): Static per-host metadata, images, deployability, and input roles
+- [hydraJobs](/hydrajobs.md): Hydra CI job sets built from flake outputs and a jobs directory
+- [API Reference](/api.md): Every export of inputs.purr.lib
 -->
+
+<!-- Source: / -->
 
 # purr
 
-purr builds a Nix flake from the files in your project. It discovers modules, packages,
-systems, homes, and the other outputs from the directory layout, so you do not have to
-wire them together by hand.
+purr reads your project directory and turns it into flake outputs. Put a module under
+`modules/`, a package under `packages/`, or a host under `systems/`, and it shows up in
+the flake without being listed anywhere.
 
-purr depends on `nixpkgs-lib`. The standalone API is a single `mkFlake` call, and the
-flake-parts module exposes the same discovery.
+## How it fits together
+
+Both front-ends call `evalProject` with the same arguments. Its result is lazy. nixpkgs
+is not imported and no system or home is evaluated until something reads an output
+that needs it.
+
+```mermaid
+flowchart TD
+  src["project directory (src)"]
+  eval["evalProject, lazy"]
+  mk["lib.mkFlake"]
+  fp["flakeModules.default"]
+  out["flake outputs"]
+
+  src --> eval
+  eval --> mk
+  eval --> fp
+  mk --> out
+  fp --> out
+```
+
+`mkFlake` loops over the systems itself and hands back the whole `outputs` attrset. The
+flake-parts module evaluates the project once and leaves the per-system loop to
+flake-parts' `perSystem`. The two front-ends are covered in
+[flake-parts Integration](/flake-parts) and [mkFlake Usage](/mkflake).
 
 ## Quick start
 
-Start from a template:
+To start a new flake, use one of the templates:
 
 ```bash
-# Standalone (mkFlake)
-nix flake init -t github:nixcafe/purr
-
-# With flake-parts
-nix flake init -t github:nixcafe/purr#flake-parts
+nix flake init -t github:nixcafe/purr               # standalone mkFlake
+nix flake init -t github:nixcafe/purr#flake-parts   # flake-parts module
 ```
 
-Or add purr to an existing flake:
+To add purr to a flake you already have:
 
-```nix
+:::code-group
+```nix [mkFlake]
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    purr.url = "https://flakehub.com/f/nixcafe/purr/0.1.*.tar.gz";
+    purr.url = "github:nixcafe/purr";
   };
 
   outputs = inputs:
@@ -54,115 +77,136 @@ Or add purr to an existing flake:
 }
 ```
 
+```nix [flake-parts]
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-parts.url = "github:hercules-ci/flake-parts";
+    purr.url = "github:nixcafe/purr";
+  };
+
+  outputs = inputs:
+    inputs.flake-parts.lib.mkFlake { inherit inputs; } {
+      imports = [ inputs.purr.flakeModules.default ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      purr = {
+        enable = true;
+        src = ./.;
+        namespace = "myproject";
+      };
+    };
+}
+```
+:::
+
+FlakeHub hosts purr too, at `https://flakehub.com/f/nixcafe/purr/0.1.*.tar.gz`.
+
 ## What purr discovers
 
-`src` is scanned for these directories:
+None of these directories are required. purr looks for each one under `src` and skips
+the ones that are missing.
 
-```
-.
-├── flake.nix
-├── modules/              → nixosModules, darwinModules, homeModules
-├── packages/             → packages.<system>.* (also registered into pkgs.*)
-├── legacyPackages/       → legacyPackages.<system>.*
-├── shells/               → devShells.<system>.*
-├── checks/               → checks.<system>.*
-├── apps/                 → apps.<system>.*
-├── overlays/             → overlays.*
-├── templates/            → templates.*
-├── formatters/           → formatter.<system>
-├── hydraJobs/            → hydraJobs.* (when enabled)
-├── lib/                  → lib.<namespace>.*
-├── systems/              → nixosConfigurations, darwinConfigurations
-└── homes/                → homeConfigurations
-```
+| Directory | Flake output | Notes |
+|---|---|---|
+| `modules/` | `nixosModules`, `darwinModules`, `homeModules` | One flat key per top-level directory |
+| `packages/` | `packages.<system>.*` | Also available as `pkgs.<name>` |
+| `legacyPackages/` | `legacyPackages.<system>.*` | Kept out of `pkgs` |
+| `shells/` | `devShells.<system>.*` | `devShells/` is tried next |
+| `checks/` | `checks.<system>.*` | |
+| `apps/` | `apps.<system>.*` | |
+| `overlays/` | `overlays.*` | Added to every `pkgs` purr builds |
+| `templates/` | `templates.*` | |
+| `formatters/` | `formatter.<system>` | `formatter/` is tried next |
+| `hydraJobs/` | `hydraJobs.*` | Needs `hydraJobs.enable` |
+| `lib/` | `lib.<namespace>.*` | Merged into `lib` for every module |
+| `systems/` | `nixosConfigurations`, `darwinConfigurations`, `images` | `hosts/` is tried next |
+| `homes/` | `homeConfigurations` | Linked to the host named in `<user>@<host>` |
 
-## Modules
+[Directory Structure](/directory-structure) has the full tree and the settings that
+change these names.
 
-Modules under `modules/` are exposed by their subdirectory path:
+## Module exports
 
-```
-modules/
-├── nixos/services/openssh/default.nix  → nixosModules.services.openssh
-├── darwin/system/defaults/default.nix  → darwinModules.system.defaults
-├── home/programs/git/default.nix       → homeModules.programs.git
-└── shared/users/default.nix            → merged into nixos + darwin
-```
+Each directory directly under `modules/<type>/` is one export. Every `default.nix` inside
+it, at any depth, belongs to that export:
 
-The default `moduleTypes` maps `nixos/` and `shared/` to `nixosModules`, `darwin/` and
-`shared/` to `darwinModules`, and `home/` to `homeModules`. See
-[Module System](/modules) for the mappings and customisation.
+:::file-tree
+* +modules
+  * +nixos
+    * +net → nixosModules.net
+      * default.nix
+      * +vpn
+        * default.nix → grouped into nixosModules.net
+    * +common
+      * default.nix → nixosModules.common
+  * +shared
+    * +common
+      * default.nix → also in nixosModules.common and darwinModules.common
+  * +home
+    * +git
+      * default.nix → homeModules.git
+:::
 
-## Namespaces
+purr also generates a `default` export per module kind that imports all the others.
+Each export has a fixed `key`. If two imports lead to the same module, it is evaluated
+once, and `disabledModules` can remove it by that key. Details are in
+[Module System](/modules).
 
-When `namespace` is set, purr passes it to every discovered module and exports the
-project lib under `lib.<namespace>`:
+## Namespaces and the project lib
 
-```nix
+If you set `namespace`, discovered modules get it as an argument. The files under
+`lib/` are merged into `lib` under that same name:
+
+:::code-group
+```nix [modules/nixos/net/default.nix]
 { config, lib, namespace, ... }:
 let
-  cfg = config.${namespace}.my-module;
+  cfg = config.${namespace}.net;
 in
 {
-  options.${namespace}.my-module.enable = lib.mkEnableOption "my module";
-  config = lib.mkIf cfg.enable { /* ... */ };
+  options.${namespace}.net.enable = lib.mkEnableOption "network defaults";
+  config = lib.mkIf cfg.enable {
+    networking.firewall.allowedTCPPorts = lib.${namespace}.ports.web;
+  };
 }
 ```
 
-## Shared lib
-
-A `lib/` directory is available as `lib.<namespace>.*` in every module, package,
-shell, and check:
-
-```nix
-# lib/default.nix
-{ lib, inputs, namespace }:
+```nix [lib/ports/default.nix]
+{ lib, namespace, ... }:
 {
-  keys = import ./keys.nix { inherit lib inputs namespace; };
-  utils = import ./utils.nix { inherit lib inputs namespace; };
+  web = [ 80 443 ];
 }
 ```
+:::
 
-Access the functions with `lib.<namespace>.keys`, `lib.<namespace>.utils`, and so on.
+Other flakes can use this lib through the `lib.<namespace>` output.
 
-## Systems and homes
+## Explore the guide
 
-Systems and homes use the `<arch>-<format>/<name>` layout:
+[flake-parts Integration](/flake-parts): Import \`flakeModules.default\` and set \`purr.\*\`. Covers \`perSystem\` pkgs and how \`flake.\*\` outputs merge.
 
-```
-systems/
-├── x86_64-linux/server/default.nix    → nixosConfigurations.server
-└── aarch64-darwin/macbook/default.nix → darwinConfigurations.macbook
+[mkFlake Usage](/mkflake): The standalone builder: its parameters, per-host inputs, and when each per-system output appears.
 
-homes/
-└── x86_64-linux/alice@server/default.nix  → homeConfigurations."alice@server"
-```
+[Module System](/modules): How exports are named and keyed, what the \`default\` bundle holds, and how to disable a module.
 
-A home named `<user>@<host>` is linked to the matching host when home-manager is
-available. See [Systems & Homes](/systems-homes) and [Host Meta](/meta).
+[Directory Structure](/directory-structure): Where purr looks for each output and how to point it at another directory.
 
-## hydraJobs
+[Systems & Homes](/systems-homes): NixOS and nix-darwin hosts, linking Home Manager users, and \`purr.users.\<user>.homeConfig\`.
 
-When enabled, `hydraJobs` mirrors buildable outputs and adds jobs from a `hydraJobs/`
-directory. See [hydraJobs](/hydrajobs).
+[Host Meta](/meta): Per-host data from \`meta.nix\` and \`hosts.\<name>.meta\`. Sets images, deployability, and input roles.
 
-## Integration modes
+[hydraJobs](/hydrajobs): Jobs from \`hydraJobs/\`, mirrored outputs, configurations, images, and renaming the output.
 
-* [flake-parts](/flake-parts): import `inputs.purr.flakeModules.default`.
-* [mkFlake](/mkflake): call `inputs.purr.lib.mkFlake` without flake-parts.
+[API Reference](/api): Every export of \`inputs.purr.lib\`, grouped by source file.
 
-## Project layout
-
-See [Directory Structure](/directory-structure) for the full layout.
-
-## API reference
-
-The library exports 43 functions. See [API Reference](/api).
+<!-- Source: /flake-parts -->
 
 # flake-parts Integration
 
-purr provides a [flake-parts](https://github.com/hercules-ci/flake-parts) module at
-`inputs.purr.flakeModules.default`. It adds the `purr.*` options and builds the
-discovered flake outputs.
+To use purr inside [flake-parts](https://github.com/hercules-ci/flake-parts), import
+`inputs.purr.flakeModules.default`. The module adds `purr.*` options and calls
+`evalProject` once, the same function `mkFlake` uses. The result is written to
+`flake.*` and `perSystem`.
 
 ## Setup
 
@@ -172,7 +216,7 @@ discovered flake outputs.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
     purr.url = "github:nixcafe/purr";
-    my-extra-modules.url = "github:user/my-extra-modules";
+    disko.url = "github:nix-community/disko";
   };
 
   outputs = inputs:
@@ -183,208 +227,273 @@ discovered flake outputs.
         enable = true;
         src = ./.;
         namespace = "cattery";
-        extraModules.nixos = [
-          inputs.my-extra-modules.nixosModules.default
-        ];
+        extraModules.nixos = [ inputs.disko.nixosModules.default ];
       };
     };
 }
 ```
 
+Per-system outputs follow flake-parts' `systems`. There is no `purr.systems` option.
+
+## Module architecture
+
+`flakeModules.default` points at `modules/default.nix`, which imports the modules in the
+table below. `options.nix` is the only one that calls `evalProject`. It stores the result
+in the read-only internal option `_purr.project`, and the others read it from there.
+
+```mermaid
+flowchart TD
+  entry["flakeModules.default"]
+  opts["options.nix"]
+  proj["_purr.project, evaluated once"]
+  fo["flake-outputs.nix"]
+  ps["per-system.nix"]
+  hj["hydra-jobs.nix"]
+  flake["config.flake"]
+  persys["perSystem outputs"]
+  jobs["flake.hydraJobs"]
+
+  entry --> opts
+  opts --> proj
+  proj --> fo
+  proj --> ps
+  proj --> hj
+  fo --> flake
+  ps --> persys
+  persys --> hj
+  hj --> jobs
+```
+
+| File | Role |
+|---|---|
+| `modules/options.nix` | Declares `options.purr.*`, stores the `evalProject` result in `_purr.project`, and exposes `_purr.perSystemOutputs` |
+| `modules/flake-outputs.nix` | Copies `_purr.project.flakeOutputs` into `config.flake` and declares a type-only `options.flake.*` for each one |
+| `modules/per-system.nix` | Sets purr's per-system outputs in `perSystem`, and `_module.args.pkgs` at `mkDefault` |
+| `modules/hydra-jobs.nix` | Builds `flake.<purr.hydraJobs.as>` from `config.allSystems`. Does not read `config.flake` |
+| `flake-module.nix` | Old entry point. Imports `./modules` |
+
+`hydra-jobs.nix` gets per-system outputs from
+`config.allSystems.<system> or (config.perSystem <system>)`. It cannot read
+`config.flake`, because that attrset contains the jobs output it is computing, and the
+evaluation would loop.
+
 ## Options
 
-All options are under the `purr.*` namespace.
+Every option is under `purr.*`.
 
 ### Core options
 
 | Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `purr.enable` | bool | `false` | Enable purr |
-| `purr.src` | path | required | Project root directory |
-| `purr.namespace` | nullOr str | `null` | Module option namespace |
-| `purr.libDir` | nullOr str | `null` | Path under `src` for the project lib; auto-detects `lib/` |
-| `purr.flattenLib` | bool | `false` | Flatten lib subdirectories into the namespace root |
-| `purr.modulesDir` | str | `"modules"` | Module directory name under `src` |
-| `purr.moduleTypes` | attrs | See below | Subdirectory mapping per output |
-| `purr.extraModules` | attrs | `{}` | `{ nixos = [...]; darwin = [...]; home = [...]; }` |
-| `purr.extraArgs` | attrs | `{}` | Custom values added to the arguments of every auto-discovered module, system `specialArgs`, and home `extraSpecialArgs`. purr's own keys win on conflict |
-| `purr.bundleModules` | bool | `false` | Include `extraModules` in the generated `default` module bundle |
-| `purr.bundleExtraModules` | bool | `true` | Include extra modules in the bundle when `bundleModules` is on |
+|---|---|---|---|
+| `purr.enable` | bool | `false` | Turn purr on |
+| `purr.src` | path | required | Project root |
+| `purr.namespace` | nullOr str | `null` | Passed to modules as `namespace`. Also the attribute name in `lib.<namespace>` |
+| `purr.libDir` | nullOr str | `null` | Project lib directory. Finds `lib/` when `null` |
+| `purr.flattenLib` | bool | `false` | Put lib subdirectories straight into `lib.<namespace>` with no nesting |
+| `purr.modulesDir` | str | `"modules"` | Name of the module directory under `src` |
+| `purr.moduleTypes` | attrsOf (listOf str) | see below | Which subdirectories make up each module kind |
+| `purr.extraModules` | attrsOf (listOf raw) | `{ }` | `{ nixos = [ ... ]; darwin = [ ... ]; home = [ ... ]; }`. Every host and home of the kind imports them |
+| `purr.bundleModules` | bool | `false` | Put `extraModules` in the generated `default` bundle |
+| `purr.bundleExtraModules` | bool | `true` | Whether the bundle includes `extraModules`. Has no effect unless `bundleModules` is `true` |
+| `purr.extraArgs` | lazyAttrsOf raw | `{ }` | More arguments for discovered files, system `specialArgs`, and home `extraSpecialArgs`. purr's own keys take precedence |
 
-Default `moduleTypes`:
+`moduleTypes` defaults to:
 
 ```nix
 {
-  nixos = ["nixos" "shared"];
-  darwin = ["darwin" "shared"];
-  home = ["home"];
+  nixos = [ "nixos" "shared" ];
+  darwin = [ "darwin" "shared" ];
+  home = [ "home" ];
 }
 ```
 
 ### Directory options
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `purr.checksDir` | nullOr str | `null` | auto-detects `checks/` |
-| `purr.shellsDir` | nullOr str | `null` | auto-detects `shells/` then `devShells/` |
-| `purr.overlaysDir` | nullOr str | `null` | auto-detects `overlays/` |
-| `purr.packagesDir` | nullOr str | `null` | auto-detects `packages/` |
-| `purr.packagesByName` | bool | `false` | Also discover packages from `packages/by-name/<shard>/<name>/package.nix` |
-| `purr.packagesToPkgs` | bool | `true` | Register discovered packages in `pkgs` as well. See [Packages](/mkflake#packages) |
-| `purr.legacyPackagesDir` | nullOr str | `null` | auto-detects `legacyPackages/` |
-| `purr.legacyPackagesByName` | bool | `false` | Also discover legacy packages from the `by-name/` layout |
-| `purr.appsDir` | nullOr str | `null` | auto-detects `apps/` |
-| `purr.templatesDir` | nullOr str | `null` | auto-detects `templates/` |
-| `purr.templatesRecursive` | bool | `false` | Scan `templates/` recursively |
-| `purr.formatterDir` | nullOr str | `null` | auto-detects `formatters/` then `formatter/`. The `default.nix` must return a derivation |
-| `purr.systemsDir` | nullOr str | `null` | auto-detects `systems/` then `hosts/` |
-| `purr.homesDir` | nullOr str | `null` | auto-detects `homes/` |
-
-### Other options
+All `*Dir` options are `nullOr str` and default to `null`. With `null`, purr looks for
+the usual names listed in
+[Directory Structure](/directory-structure#directory-resolution).
 
 | Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `purr.nixpkgsConfig` | attrs | `{}` | nixpkgs config such as `allowUnfree` |
-| `purr.inputsFor` | nullOr fn | `null` | Filter or replace the flake inputs that purr uses internally. Accepts `{ inputs, ... } -> inputs'` or a plain attrset. Modules still receive the raw `inputs`. See [Per-host inputs](/mkflake#per-host-inputs-multi-nixpkgs) |
-| `purr.autoInject` | bool | `true` | Inject `networking.hostName`, `home.username`, and `home.homeDirectory` with `lib.mkDefault` |
-| `purr.outputsBuilder` | fn | `(_: {})` | Additional per-system outputs. Called with `{ pkgs, system, lib, inputs, namespace }` plus every `extraArgs` key. The result is deep-merged into the per-system outputs |
-| `purr.hosts` | attrs | `{}` | Per-host config: `purr.hosts.<name>.meta = { images = [...]; deployable = true; roles.nixpkgs = "..."; ... }`, deep-merged over the host's `meta.nix`. See [Host Meta](/meta) |
+|---|---|---|---|
+| `purr.checksDir` | nullOr str | `null` | `checks/` |
+| `purr.shellsDir` | nullOr str | `null` | `shells/`, then `devShells/` |
+| `purr.overlaysDir` | nullOr str | `null` | `overlays/` |
+| `purr.packagesDir` | nullOr str | `null` | `packages/` |
+| `purr.legacyPackagesDir` | nullOr str | `null` | `legacyPackages/` |
+| `purr.appsDir` | nullOr str | `null` | `apps/` |
+| `purr.formatterDir` | nullOr str | `null` | `formatters/`, then `formatter/` |
+| `purr.templatesDir` | nullOr str | `null` | `templates/` |
+| `purr.systemsDir` | nullOr str | `null` | `systems/`, then `hosts/` |
+| `purr.homesDir` | nullOr str | `null` | `homes/` |
+
+### Package and overlay options
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `purr.extraOverlays` | listOf overlay | `[ ]` | Added to every `pkgs` purr builds, after `overlays/` and before the packages overlay. Not exported in `flake.overlays` |
+| `purr.packagesByName` | bool | `false` | Also read `packages/by-name/<shard>/<name>/package.nix` |
+| `purr.packagesToPkgs` | bool | `true` | Make discovered packages available as `pkgs.<name>`. See [Packages](/mkflake#packages) |
+| `purr.legacyPackagesByName` | bool | `false` | Also read a `by-name/` tree for legacy packages |
+| `purr.templatesRecursive` | bool | `false` | Look for templates in nested directories under `templates/` |
+| `purr.nixpkgsConfig` | attrsOf anything | `{ }` | nixpkgs config, for example `allowUnfree`. Used for every `pkgs` and set as `nixpkgs.config` on hosts |
+
+### Systems, inputs, and outputs
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `purr.inputsFor` | nullOr (functionTo attrs or attrs) | `null` | The inputs purr builds from. A function gets `{ inputs }`. Modules still get the raw `inputs`. See [Per-host inputs](/mkflake#per-host-inputs) |
+| `purr.hosts` | attrsOf (submodule) | `{ }` | `purr.hosts.<name>.meta`, deep-merged over that host's `meta.nix`. See [Host Meta](/meta) |
+| `purr.autoInject` | bool | `true` | Set `networking.hostName`, and for standalone homes `home.username` / `home.homeDirectory`, at `mkDefault` |
+| `purr.outputsBuilder` | functionTo attrs | `_: { }` | More per-system outputs, deep-merged over discovered ones. Every key has to be a valid `perSystem` option |
 
 ### hydraJobs options
 
-All under `purr.hydraJobs.*`. See the [hydraJobs](/hydrajobs) page for details.
-
 | Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `purr.hydraJobs.enable` | bool | `false` | Enable the `hydraJobs` flake output |
-| `purr.hydraJobs.as` | str | `"hydraJobs"` | Name of the flake output carrying the jobs |
-| `purr.hydraJobs.dir` | nullOr str | `null` | Jobs directory; auto-detects `hydraJobs/` |
-| `purr.hydraJobs.systems` | nullOr \[str] | `null` | Restrict CI jobs to these systems. Also restricts the top-level `images` output |
-| `purr.hydraJobs.include` | nullOr \[str] | `null` | Outputs to mirror into hydraJobs; `null` auto-detects |
-| `purr.hydraJobs.extra` | attrs | `{}` | Extra jobs merged last, highest priority |
+|---|---|---|---|
+| `purr.hydraJobs.enable` | bool | `false` | Produce the jobs output |
+| `purr.hydraJobs.as` | str | `"hydraJobs"` | Name of the output. A reserved flake output name throws |
+| `purr.hydraJobs.dir` | nullOr str | `null` | Jobs directory. Finds `hydraJobs/` when `null` |
+| `purr.hydraJobs.systems` | nullOr (listOf str) | `null` | Systems to build. `null` uses flake-parts' `systems`. Also filters `flake.images` |
+| `purr.hydraJobs.include` | nullOr (listOf str) | `null` | Outputs to mirror. `null` picks them automatically |
+| `purr.hydraJobs.extra` | attrsOf anything | `{ }` | Jobs merged last. They override everything else |
 
-## Custom module directories
+## `perSystem` pkgs
 
-Change which subdirectories are scanned for each module type:
+purr builds one `pkgs` per system with `project.mkPkgs`. That is the effective `nixpkgs`
+imported with `purr.nixpkgsConfig` and purr's overlay list.
+
+:::steps
+### Shared overlays
+
+All `pkgs` that purr imports get the same overlays in the same order. First the ones in
+`overlays/`, then `purr.extraOverlays`, then the packages overlay if `packagesToPkgs` is
+enabled.
+
+### Handed to other perSystem modules
+
+purr sets `perSystem._module.args.pkgs = lib.mkDefault <purr pkgs>`. flake-parts would
+otherwise pass `inputs'.nixpkgs.legacyPackages`. With purr's `pkgs`, your own
+`perSystem` code can use `pkgs.<package>` for any discovered package.
+
+### Still overridable
+
+Since purr uses `mkDefault`, a plain definition replaces it:
 
 ```nix
-purr.moduleTypes = {
-  nixos = ["nixos" "shared" "container" "nixos-musl"];
+perSystem = { system, ... }: {
+  _module.args.pkgs = import inputs.nixpkgs {
+    inherit system;
+    config.allowUnfree = true;
+  };
 };
 ```
 
-## Extra modules from other flakes
+This only changes what other `perSystem` modules get. purr keeps building its discovered
+outputs with its own `pkgs`.
+:::
 
-Inject external modules alongside auto-discovered ones:
+The `hasNixpkgs` check looks at the effective inputs, not at the `pkgs` argument. If
+there is no effective `nixpkgs`, purr does not set `_module.args.pkgs`, and the module
+system's `pkgs` is used as is.
 
-```nix
-purr.extraModules = {
-  nixos = [
-    inputs.my-extra-modules.nixosModules.default
-    inputs.disko.nixosModules.default
-  ];
-};
-```
+## Mergeable `flake.*` outputs
 
-## Default module bundle
+purr declares `options.flake.<name>` with a type only, without `default` or `description`.
+It does so only for outputs it emits: `darwinModules`, `homeModules`,
+`darwinConfigurations`, `homeConfigurations`, `images`, and `templates`. flake-parts
+already declares `nixosModules`, `nixosConfigurations`, and `overlays`.
 
-A `default` module that imports all discovered sub-modules is generated for
-`nixosModules`, `darwinModules`, and `homeModules`. It is skipped when a discovered
-module set or `extraModules` already defines `default`. Consumers can import the
-bundle with:
+* Another module can declare the same output and the declarations merge. Home Manager's
+  flake module, for example, declares `flake.homeModules`.
+* Other modules can add attributes to the outputs purr sets.
+* purr does not declare outputs it has nothing for. Without image hosts, there is no
+  `flake.images`.
 
-```nix
-{ imports = [ inputs.myflake.nixosModules.default ]; }
-```
-
-`bundleModules` (default `false`) controls whether `extraModules` are folded into this
-bundle. Set it to `true` and leave `bundleExtraModules = true` to include them, or set
-`bundleExtraModules = false` to bundle only the auto-discovered modules:
+purr does not declare `flake.lib`, so you can choose its type. Declare it yourself to
+add attributes next to the project lib:
 
 ```nix
-purr.bundleModules = true;        # include extraModules in the default bundle
-purr.bundleExtraModules = false;  # only discovered modules in the bundle
+{ lib, ... }:
+{
+  options.flake.lib = lib.mkOption {
+    type = lib.types.lazyAttrsOf lib.types.raw;
+    default = { };
+  };
+  config.flake.lib.helpers = import ./helpers.nix;
+}
 ```
 
-## Formatter and legacy packages
+## Disabling exported modules
 
-Discovery works the same as in mkFlake. A `formatters/default.nix` that returns a
-derivation becomes `formatter.<system>`, and `legacyPackages/<name>/default.nix`
-becomes `legacyPackages.<system>.<name>`:
+flake-parts gives `flake.nixosModules.<name>` and the other module outputs the type
+`types.deferredModule`. That type wraps purr's keyed export in
+`{ _file; imports = [ ... ]; }`, which has no key. `moduleKeys` unwraps it:
 
 ```nix
-# formatters/default.nix
-{ pkgs, ... }: pkgs.nixfmt-rfc-style
-
-# legacyPackages/hello/default.nix
-{ pkgs, ... }: pkgs.hello
+{ inputs, ... }:
+{
+  disabledModules = inputs.purr.lib.moduleKeys inputs.self.nixosModules.net;
+}
 ```
 
-To also scan the `by-name/` layout for legacy packages:
+More in [Module System: Disabling a module](/modules#disabling-a-module).
 
-```nix
-purr.legacyPackagesByName = true;   # also scan legacyPackages/by-name/
-```
-
-Checks, shells, apps, overlays, and templates use the same directories and module
-shapes as mkFlake. See [checks and shells](/mkflake#checks-and-shells),
-[apps](/mkflake#apps), and
-[overlays and templates](/mkflake#overlays-and-templates).
-
-## Outputs builder
-
-`purr.outputsBuilder` works like mkFlake's `outputsBuilder`. It receives
-`{ pkgs, system, lib, inputs, namespace }` plus every `extraArgs` key, and its result
-is deep-merged with the discovered per-system outputs:
-
-```nix
-purr.outputsBuilder = { pkgs, system, lib, namespace, ... }: {
-  packages.fmt = pkgs.nixfmt-rfc-style;
-};
-```
-
-## Hydra CI
-
-Generate a `hydraJobs` output that mirrors configuration outputs and adds custom jobs
-from a `hydraJobs/` directory:
+## hydraJobs
 
 ```nix
 purr.hydraJobs = {
   enable = true;
-  systems = ["x86_64-linux"];
-  include = [ "nixosConfigurations" "homeConfigurations" ];
+  systems = [ "x86_64-linux" ];
 };
 ```
 
-In flake-parts mode, hydraJobs mirrors the config outputs
-(`nixosConfigurations`, `darwinConfigurations`, `homeConfigurations`), images,
-directory jobs, and `extra`. The per-system outputs (`checks`, `packages`,
-`devShells`, `legacyPackages`, `formatter`) are not auto-mirrored; add them through
-`purr.hydraJobs.extra` if needed.
+The jobs have the same groups as with `mkFlake`: per-system outputs, configurations,
+images, jobs from `hydraJobs/`, and `extra`. The per-system part is read from the final
+`perSystem` config, so outputs added by other flake-parts modules get jobs too. If
+`hydraJobs.systems` lists a system that flake-parts' `systems` does not, purr evaluates
+it when needed.
 
-See the [hydraJobs](/hydrajobs) page for the full reference.
+:::danger[Reserved output names]
+`purr.hydraJobs.as` must not be one of these flake outputs, which flake-parts or purr
+already define:
+
+| Group | Reserved names |
+|---|---|
+| Per-system | `apps` `checks` `devShells` `formatter` `legacyPackages` `packages` |
+| Modules | `nixosModules` `darwinModules` `homeModules` |
+| Configurations | `nixosConfigurations` `darwinConfigurations` `homeConfigurations` |
+| Other | `overlays` `templates` `images` `lib` |
+
+With a reserved name, evaluating `config.flake` throws
+`purr.hydraJobs.as cannot be a reserved flake output name`.
+:::
+
+The [hydraJobs](/hydrajobs) page has the details.
+
+## Outputs builder
+
+`purr.outputsBuilder` gets `{ pkgs, system, lib, inputs, namespace }` and every
+`extraArgs` key. `system` is the system string from `perSystem`, so reading it does not
+evaluate `pkgs`. purr deep-merges what it returns over the discovered per-system
+outputs. A derivation in the result replaces the old value outright:
+
+```nix
+purr.outputsBuilder = { pkgs, ... }: {
+  packages.fmt = pkgs.nixfmt-tree;
+  formatter = pkgs.nixfmt-tree;
+};
+```
 
 ## Namespace lib output
 
-When a `lib/` directory exists and `namespace` is set, purr exports the namespace lib
-as a flake output in both mkFlake and flake-parts modes. When `namespace` is `null`,
-the same lib is exported at `lib`:
-
-```nix
-# lib/default.nix
-{ lib, inputs, namespace }:
-{
-  utils = import ./utils.nix { inherit lib inputs namespace; };
-}
-```
+If `lib/` exists, the project lib is exported at `flake.lib.<namespace>`. Without a
+namespace it is `flake.lib` itself:
 
 ```bash
-nix eval .#lib.myproject.utils
+nix eval .#lib.cattery.keys --apply builtins.attrNames
 ```
 
 ## Extra args
-
-Pass custom values to every auto-discovered module:
 
 ```nix
 purr.extraArgs = {
@@ -392,26 +501,36 @@ purr.extraArgs = {
 };
 ```
 
-Modules receive `extraArgs` values as function parameters:
-
 ```nix
-# modules/nixos/server/default.nix
-{ deploymentTarget, config, lib, ... }:
+# systems/x86_64-linux/server/default.nix
+{ deploymentTarget, lib, ... }:
 {
-  services.nginx.virtualHosts."myapp" = lib.mkIf (deploymentTarget == "production") {
-    # ...
-  };
+  services.nginx.enable = deploymentTarget == "production";
 }
 ```
 
-The keys are passed to packages, shells, checks, apps, templates, system
-`specialArgs`, home `extraSpecialArgs`, and `outputsBuilder`. purr's own keys
-(`inputs`, `pkgs`, `namespace`, `lib`, and similar) override `extraArgs` on conflict.
+Packages, shells, checks, apps, templates, files in `hydraJobs/`, `outputsBuilder`,
+system `specialArgs`, and home `extraSpecialArgs` all receive the `extraArgs` keys. If a
+key clashes with one of purr's own (`inputs`, `namespace`, `lib`, `pkgs`, `system`,
+`purr`, ...), purr's value is used.
+
+## Compatibility entry point
+
+Flakes that import the module by path still work:
+
+```nix
+imports = [ "${inputs.purr}/flake-module.nix" ];
+```
+
+`flake-module.nix` imports `./modules` and nothing else. It is the same as
+`inputs.purr.flakeModules.default`.
+
+<!-- Source: /mkflake -->
 
 # mkFlake Usage
 
-`mkFlake` builds a flake from a project directory without flake-parts. The call returns
-the complete `outputs` attrset.
+`mkFlake` turns a project directory into a flake without flake-parts. Its return value
+is the whole `outputs` attrset.
 
 ## Basic usage
 
@@ -428,114 +547,131 @@ the complete `outputs` attrset.
       src = ./.;
       namespace = "myproject";
       outputsBuilder = { pkgs, ... }: {
-        formatter = pkgs.nixfmt;
+        formatter = pkgs.nixfmt-tree;
       };
     };
 }
 ```
 
+## How outputs are assembled
+
+`mkFlake` calls `evalProject` with its arguments and imports nixpkgs once for each
+system. The outputs come from three layers, merged in order. If two layers define the
+same name, the later one is kept.
+
+```mermaid
+flowchart TD
+  args["mkFlake arguments"]
+  eval["evalProject"]
+  pkgs["one pkgs per system"]
+  l1["1. flakeOutputs"]
+  l2["2. per-system outputs"]
+  l3["3. hydraJobs.as, when enabled"]
+  out["flake outputs"]
+
+  args --> eval
+  eval --> l1
+  eval --> pkgs
+  pkgs --> l2
+  pkgs --> l3
+  l1 --> out
+  l2 --> out
+  l3 --> out
+```
+
+`flakeOutputs` holds the module exports, overlays, templates, configurations, images, and
+the project lib. The per-system outputs are transposed from `<system>.<output>` into
+`<output>.<system>`.
+
+* An output with nothing in it is left out. No packages means no `packages`. A system
+  is listed only under outputs that have something for it.
+* `formatter.<system>` is there if `<formatterDir>/default.nix` exists or
+  `outputsBuilder` sets one.
+* `images` is there if at least one host lists `images` in its meta.
+* `nixosConfigurations` and `darwinConfigurations` need at least one deployable host.
+* `nixosModules`, `darwinModules`, and `homeModules` are always present, because each
+  holds the generated `default` bundle.
+
 ## Parameters
 
+`mkFlake` silently ignores arguments it does not know. A misspelled name will not raise
+an error, so compare yours against the tables below.
+
+### Core
+
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `inputs` | attrs | required | Flake inputs. `nixpkgs` is required. `home-manager` (or `homeManager`) enables home-manager outputs, and `nix-darwin` (or `darwin`) enables darwin support |
-| `inputsFor` | fn | identity | Filter or replace the flake inputs that purr uses internally. Accepts `{ inputs, ... } -> inputs'` or a plain attrset. Modules still receive the raw `inputs`. See [Per-host inputs](#per-host-inputs-multi-nixpkgs) |
-| `src` | path | required | Project root directory |
-| `namespace` | nullOr str | `null` | Module option namespace, also used as the lib key (`lib.<namespace>`) |
-| `libDir` | nullOr str | `null` | Lib directory relative to `src`; auto-detects `lib/` |
-| `flattenLib` | bool | `false` | Flatten lib subdirectories into the namespace root |
-| `systems` | list | `["x86_64-linux" "aarch64-linux" "aarch64-darwin"]` | Systems to generate per-system outputs for |
-| `nixpkgsConfig` | attrs | `{}` | nixpkgs config such as `allowUnfree` |
-| `outputsBuilder` | fn | `(_: {})` | Per-system extra outputs. Called with `{ pkgs, system, inputs, namespace, lib, ... }` plus every `extraArgs` key. The result is deep-merged with the discovered outputs |
-| `modulesDir` | str | `"modules"` | Module directory name under `src` |
-| `moduleTypes` | attrs | `{ nixos = [...]; darwin = [...]; home = [...]; }` | Subdirectory mapping per output |
-| `extraModules` | attrs | `{}` | Raw module injection: `{ nixos = [...]; darwin = [...]; home = [...]; }` |
-| `extraArgs` | attrs | `{}` | Custom values added to the arguments of every auto-discovered module, system `specialArgs`, and home `extraSpecialArgs`. purr's own keys win on conflict |
-| `hosts` | attrs | `{}` | Per-host config: `hosts.<name>.meta = { images = [...]; deployable = true; roles.nixpkgs = "..."; ... }`, deep-merged over the host's `meta.nix`. See [Host Meta](/meta) |
-| `bundleModules` | bool | `false` | Include `extraModules` in the generated `default` module bundle |
-| `bundleExtraModules` | bool | `true` | Include extra modules in the bundle when `bundleModules` is on |
-| `checksDir` | nullOr str | `null` | auto-detects `checks/` |
-| `shellsDir` | nullOr str | `null` | auto-detects `shells/` then `devShells/` |
-| `overlaysDir` | nullOr str | `null` | auto-detects `overlays/` |
-| `packagesDir` | nullOr str | `null` | auto-detects `packages/` |
-| `packagesByName` | bool | `false` | Also discover packages from `packages/by-name/<shard>/<name>/package.nix` |
-| `packagesToPkgs` | bool | `true` | Register discovered packages in `pkgs` as well. See [Packages](#packages) |
-| `legacyPackagesDir` | nullOr str | `null` | auto-detects `legacyPackages/` |
-| `legacyPackagesByName` | bool | `false` | Also discover legacy packages from the `by-name/` layout |
-| `appsDir` | nullOr str | `null` | auto-detects `apps/` |
-| `templatesDir` | nullOr str | `null` | auto-detects `templates/` |
-| `templatesRecursive` | bool | `false` | Scan `templates/` recursively |
-| `formatterDir` | nullOr str | `null` | auto-detects `formatters/` then `formatter/`. The `default.nix` must return a derivation |
-| `systemsDir` | nullOr str | `null` | auto-detects `systems/` then `hosts/` |
-| `homesDir` | nullOr str | `null` | auto-detects `homes/` |
-| `autoInject` | bool | `true` | Inject `networking.hostName`, `home.username`, and `home.homeDirectory` with `lib.mkDefault` |
-| `hydraJobs` | attrs | `{}` | Hydra CI options: `{ enable, as, dir, systems, include, extra }`. See below |
+|---|---|---|---|
+| `inputs` | attrs | required | The flake's raw inputs. Modules always get these |
+| `src` | path | required | Project root |
+| `inputsFor` | nullOr (function or attrs) | `null` | The inputs purr builds from. `null` means `inputs`. A function gets `{ inputs }`. An attrset is used directly. See [Per-host inputs](/mkflake#per-host-inputs) |
+| `namespace` | nullOr str | `null` | Passed to modules as `namespace`. Also the attribute name in `lib.<namespace>` |
+| `systems` | listOf str | `[ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ]` | Systems that get per-system outputs and hydraJobs |
+| `nixpkgsConfig` | attrs | `{ }` | nixpkgs config, for example `allowUnfree`. Used for every `pkgs` and set as `nixpkgs.config` on hosts |
+| `extraArgs` | attrs | `{ }` | More arguments for discovered files, system `specialArgs`, and home `extraSpecialArgs`. purr's own keys take precedence |
+| `outputsBuilder` | function | `_: { }` | More per-system outputs. Gets `{ pkgs, system, lib, inputs, namespace }` and the `extraArgs` keys. Deep-merged over discovered outputs. Derivations replace old values outright |
 
-## Hydra CI
+Anything that imports `pkgs` needs `nixpkgs` in the effective inputs. Homes need
+`home-manager` (or `homeManager`). Darwin hosts need `nix-darwin` (or `darwin`).
 
-`hydraJobs` mirrors buildable outputs and adds jobs from a `hydraJobs/` directory:
+### Lib and modules
 
-```nix
-inputs.purr.lib.mkFlake {
-  inherit inputs;
-  src = ./.;
-  hydraJobs = {
-    enable = true;
-    systems = ["x86_64-linux"];
-    include = [ "checks" "packages" "nixosConfigurations" ];
-  };
-}
-```
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `libDir` | nullOr str | `null` | Project lib directory. Finds `lib/` when `null` |
+| `flattenLib` | bool | `false` | Put lib subdirectories straight into `lib.<namespace>` with no nesting |
+| `modulesDir` | str | `"modules"` | Name of the module directory under `src` |
+| `moduleTypes` | attrsOf (listOf str) | `{ nixos = [ "nixos" "shared" ]; darwin = [ "darwin" "shared" ]; home = [ "home" ]; }` | Which subdirectories make up each module kind |
+| `extraModules` | attrsOf (listOf module) | `{ }` | Imported by every host and home of the kind |
+| `bundleModules` | bool | `false` | Put `extraModules` in the generated `default` bundle |
+| `bundleExtraModules` | bool | `true` | Whether the bundle includes `extraModules`. Has no effect unless `bundleModules` is `true` |
 
-See the [hydraJobs](/hydrajobs) page for the full reference.
+### Packages and overlays
 
-## Customizing systems
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `overlaysDir` | nullOr str | `null` | Finds `overlays/` when `null` |
+| `extraOverlays` | listOf overlay | `[ ]` | Added to every `pkgs`, after `overlays/` and before the packages overlay. Not exported |
+| `packagesDir` | nullOr str | `null` | Finds `packages/` when `null` |
+| `packagesByName` | bool | `false` | Also read `packages/by-name/<shard>/<name>/package.nix` |
+| `packagesToPkgs` | bool | `true` | Make discovered packages available as `pkgs.<name>`. See [Packages](/mkflake#packages) |
+| `legacyPackagesDir` | nullOr str | `null` | Finds `legacyPackages/` when `null` |
+| `legacyPackagesByName` | bool | `false` | Also read a `by-name/` tree for legacy packages |
 
-```nix
-inputs.purr.lib.mkFlake {
-  inherit inputs;
-  src = ./.;
-  systems = [ "x86_64-linux" "aarch64-linux" ];
-}
-```
+### Other per-system outputs and templates
 
-## Custom module directories
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `checksDir` | nullOr str | `null` | Finds `checks/` when `null` |
+| `shellsDir` | nullOr str | `null` | Finds `shells/`, then `devShells/` |
+| `appsDir` | nullOr str | `null` | Finds `apps/` when `null` |
+| `formatterDir` | nullOr str | `null` | Finds `formatters/`, then `formatter/` |
+| `templatesDir` | nullOr str | `null` | Finds `templates/` when `null` |
+| `templatesRecursive` | bool | `false` | Look for templates in nested directories under `templates/` |
 
-```nix
-inputs.purr.lib.mkFlake {
-  inherit inputs;
-  src = ./.;
-  moduleTypes = {
-    nixos = ["nixos" "shared" "container"];
-  };
-}
-```
+### Systems, homes, and CI
 
-## Systems and homes
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `systemsDir` | nullOr str | `null` | Finds `systems/`, then `hosts/` |
+| `homesDir` | nullOr str | `null` | Finds `homes/` when `null` |
+| `autoInject` | bool | `true` | Set `networking.hostName`, and for standalone homes `home.username` / `home.homeDirectory`, at `mkDefault` |
+| `hosts` | attrsOf attrs | `{ }` | `hosts.<name>.meta`, deep-merged over that host's `meta.nix`. See [Host Meta](/meta) |
+| `hostsMeta` | attrsOf attrs | `{ }` | `{ <name> = meta; }`, deep-merged over `hosts.<name>.meta` |
+| `hydraJobs` | attrs | `{ }` | `{ enable, as, dir, systems, include, extra }`. See [hydraJobs](/hydrajobs) |
+
+## Per-host inputs
+
+`inputsFor` decides which inputs purr builds from. Each host can then pick among those
+for a given role through `meta.roles.<role>`. Modules keep getting the original
+`inputs` either way.
 
 ```nix
-inputs.purr.lib.mkFlake {
-  inherit inputs;
-  src = ./.;
-  systemsDir = "systems";   # or "hosts", or null to auto-detect
-  homesDir = "homes";
-}
-```
-
-## Per-host inputs (multi-nixpkgs)
-
-`inputsFor` selects which inputs purr builds from. A host then points at one of those
-inputs with `meta.roles.<role>`. Modules always keep the original `inputs` argument.
-The replacement only affects how purr builds pkgs, system configs, home configs, and
-the merged lib. See [Host Meta: roles](/meta#roles-per-host-inputs) for the role
-reference.
-
-```nix
-# flake.nix
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
+    home-manager.url = "github:nix-community/home-manager/release-25.05";
+    home-manager-unstable.url = "github:nix-community/home-manager";
     purr.url = "github:nixcafe/purr";
   };
 
@@ -543,129 +679,153 @@ reference.
     inputs.purr.lib.mkFlake {
       inherit inputs;
       src = ./.;
-      inputsFor = { inputs, ... }: {
-        inherit (inputs) nixpkgs;
-        inherit (inputs) nixpkgs-unstable;
+      inputsFor = { inputs }: {
+        inherit (inputs) nixpkgs nixpkgs-unstable home-manager home-manager-unstable;
       };
-      hosts.server.meta.roles.nixpkgs = "nixpkgs-unstable";
+      hosts.workstation.meta.roles = {
+        nixpkgs = "nixpkgs-unstable";
+        home-manager = "home-manager-unstable";
+      };
     };
 }
 ```
 
-The same role can be set in `meta.nix`:
+* A role value is a key in the effective inputs. Naming a key that `inputsFor` left out
+  throws.
+* A home takes `roles.nixpkgs` and `roles.home-manager` from the host in its
+  `<user>@<host>` name. In this example the standalone
+  `homeConfigurations."alice@workstation"` is built from `nixpkgs-unstable` and
+  `home-manager-unstable`.
+* A home with no matching host uses `nixpkgs` and the default `home-manager` input.
 
-```nix
-# systems/x86_64-linux/server/meta.nix
-{ roles.nixpkgs = "nixpkgs-unstable"; }
-```
+All roles are listed under [Host Meta: roles](/meta#roles).
 
-Supported role keys are `nixpkgs`, `home-manager`, and `nix-darwin`. Homes inherit
-their linked system's nixpkgs; unmatched homes use the effective-input default.
-
-## Formatter
-
-A per-system formatter is discovered from `formatters/` or `formatter/`. The
-`default.nix` receives `{ pkgs, lib, system, namespace, inputs, ... }` and must return
-a derivation:
-
-```nix
-# formatters/default.nix
-{ pkgs, ... }: pkgs.nixfmt-rfc-style
-```
-
-This produces `formatter.<system>`, which `nix fmt` uses. `outputsBuilder` can override
-it:
+## Hydra CI
 
 ```nix
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
-  outputsBuilder = { pkgs, ... }: {
-    formatter = pkgs.alejandra;
+  hydraJobs = {
+    enable = true;
+    systems = [ "x86_64-linux" ];
+    include = [ "checks" "packages" "nixosConfigurations" ];
   };
 }
 ```
 
-## Packages
+Jobs from the directory and mirrored per-system outputs are only built for `systems`.
+`hydraJobs.systems` can pick a subset of that list. The jobs output is merged last, and
+`mkFlake` does not check `hydraJobs.as` against existing outputs. Use a name that is not
+taken. See [hydraJobs](/hydrajobs).
 
-Modules under `packages/` are exposed as `packages.<system>.<name>`. When
-`packagesToPkgs = true` (the default), they are also registered in `pkgs`, so any
-per-system module or host config can reference them as `pkgs.<name>`:
+## Per-system arguments
 
-```nix
-# packages/hello/default.nix
-{ lib, ... }: { /* ... */ }
-```
-
-```nix
-# checks/lint/default.nix
-{ pkgs, ... }: pkgs.hello   # the discovered package
-```
-
-Each discovered package is wrapped like a `callPackage` package, so
-`.override` and `.overrideAttrs` work, and packages can depend on each other:
+Files in `packages/`, `legacyPackages/`, `shells/`, `checks/`, `apps/`, `formatters/`, and
+`hydraJobs/`, and the `outputsBuilder` function, receive `system` as an argument. purr
+passes the system string it is iterating over, so reading `system` does not evaluate
+`pkgs`, and purr never reads the deprecated `pkgs.system`:
 
 ```nix
-# packages/wrapper/default.nix
-# `hello` resolves from `pkgs`
-{ hello, ... }: hello.override { /* ... */ }
-```
-
-Registration is a nixpkgs overlay built on the package-set fixpoint. One-way
-dependencies resolve lazily. Mutually recursive packages recurse, as in any nixpkgs
-overlay.
-
-Set `packagesToPkgs = false` to keep packages out of `pkgs`. They remain available as
-`packages.<system>.<name>`:
-
-```nix
-inputs.purr.lib.mkFlake {
-  inherit inputs;
-  src = ./.;
-  packagesToPkgs = false;
+# checks/git-hooks/default.nix
+{ inputs, system, ... }:
+inputs.git-hooks.lib.${system}.run {
+  src = ../..;
+  hooks.nixfmt.enable = true;
 }
 ```
 
+Packages that reach `pkgs` through the packages overlay get `system` from
+`pkgs.stdenv.hostPlatform.system`. In NixOS, nix-darwin, and Home Manager modules, read
+`pkgs.stdenv.hostPlatform.system` as well. Do not use `pkgs.system`, which nixpkgs has
+deprecated.
+
+## Formatter
+
+`formatters/default.nix` (or `formatter/default.nix`) gets the per-system arguments and
+returns a derivation:
+
+```nix
+# formatters/default.nix
+{ pkgs, ... }: pkgs.nixfmt-tree
+```
+
+That becomes `formatter.<system>`, which `nix fmt` runs. To use something else, return a
+formatter from `outputsBuilder`:
+
+```nix
+outputsBuilder = { pkgs, ... }: {
+  formatter = pkgs.alejandra;
+};
+```
+
+## Packages
+
+`packages/<name>/default.nix` becomes `packages.<system>.<name>`. `packagesToPkgs` is
+`true` by default, and it adds every package to `pkgs` through an overlay. Per-system
+files, hosts, and homes can then refer to `pkgs.<name>`:
+
+:::code-group
+```nix [packages/motd/default.nix]
+{ writeShellScriptBin, ... }:
+writeShellScriptBin "motd" "echo 'welcome to the cattery'"
+```
+
+```nix [packages/greeter/default.nix]
+# `motd` resolves from pkgs, which includes discovered packages.
+{ motd, writeShellScriptBin, ... }:
+writeShellScriptBin "greeter" "${motd}/bin/motd"
+```
+
+```nix [checks/greeter/default.nix]
+{ pkgs, ... }:
+pkgs.runCommand "greeter-check" { } "${pkgs.greeter}/bin/greeter > $out"
+```
+:::
+
+* If a package has the same name as a nixpkgs attribute, yours takes its place in `pkgs`.
+  With `packages/hello/`, every `pkgs` purr builds has your `hello`.
+* Packages are wrapped in `lib.makeOverridable`. `.override` and `.overrideAttrs` behave
+  as they do with `callPackage`.
+* The overlay reads from `final`, the finished package set. A package can depend on
+  another one and it resolves lazily. Two packages that depend on each other hit
+  infinite recursion, as they would in any overlay.
+* With `packagesToPkgs = false`, packages are not added to `pkgs`. You can still reach
+  them at `packages.<system>.<name>`.
+
 ## Legacy packages
 
-`legacyPackages.<system>.*` is discovered from `legacyPackages/`. These packages are
-not added to `pkgs`:
+`legacyPackages/<name>/default.nix` becomes `legacyPackages.<system>.<name>`. These do
+not go into `pkgs`:
 
 ```nix
 # legacyPackages/hello/default.nix
 { pkgs, ... }: pkgs.hello
 ```
 
-```nix
-inputs.purr.lib.mkFlake {
-  inherit inputs;
-  src = ./.;
-  legacyPackagesByName = true;   # also scan legacyPackages/by-name/<shard>/<name>/package.nix
-}
-```
-
-Build one with `nix build .#legacyPackages.<system>.hello`.
+`legacyPackagesByName = true` also reads
+`legacyPackages/by-name/<shard>/<name>/package.nix`.
 
 ## Checks and shells
 
-`checks/<name>/default.nix` becomes `checks.<system>.<name>`, and
-`shells/<name>/default.nix` becomes `devShells.<system>.<name>`:
-
 ```nix
 # checks/lint/default.nix
-{ pkgs, ... }: pkgs.runCommand "lint" { } "true"
+{ pkgs, ... }: pkgs.runCommand "lint" { } "touch $out"
 
-# shells/dev/default.nix
+# shells/default/default.nix
 { pkgs, ... }: pkgs.mkShell { packages = [ pkgs.git ]; }
 ```
 
+You get `checks.<system>.lint` and `devShells.<system>.default`.
+
 ## Apps
 
-`apps/<name>/default.nix` becomes `apps.<system>.<name>` and must return a flake app:
+`apps/<name>/default.nix` returns a flake app and becomes `apps.<system>.<name>`:
 
 ```nix
 # apps/hello/default.nix
-{ pkgs, ... }: {
+{ pkgs, ... }:
+{
   type = "app";
   program = "${pkgs.hello}/bin/hello";
 }
@@ -673,11 +833,8 @@ Build one with `nix build .#legacyPackages.<system>.hello`.
 
 ## Overlays and templates
 
-`overlays/<name>/default.nix` becomes `overlays.<name>`, and
-`templates/<name>/default.nix` becomes `templates.<name>`:
-
 ```nix
-# overlays/custom/default.nix
+# overlays/no-check/default.nix
 _final: prev: {
   hello = prev.hello.overrideAttrs (_: { doCheck = false; });
 }
@@ -689,21 +846,26 @@ _final: prev: {
 }
 ```
 
-## Extra args
+You get `overlays.no-check` and `templates.rust`. A plain `final: prev:` overlay is
+exported as written. A template file can also be a function of
+`{ lib, inputs, namespace }`.
 
-Pass custom values to every auto-discovered module:
+Use `extraOverlays` for overlays from other flakes. They are added to every `pkgs` purr
+builds and are not exported:
+
+```nix
+extraOverlays = [ inputs.rust-overlay.overlays.default ];
+```
+
+## Extra args
 
 ```nix
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
-  extraArgs = {
-    deploymentTarget = "production";
-  };
+  extraArgs.deploymentTarget = "production";
 }
 ```
-
-Modules receive `extraArgs` values as function parameters:
 
 ```nix
 # packages/myapp/default.nix
@@ -711,411 +873,787 @@ Modules receive `extraArgs` values as function parameters:
 pkgs.writeText "myapp" "target: ${deploymentTarget}"
 ```
 
-The keys are passed to packages, shells, checks, apps, templates, system
-`specialArgs`, home `extraSpecialArgs`, and `outputsBuilder`. purr's own keys
-(`inputs`, `pkgs`, `namespace`, `lib`, and similar) override `extraArgs` on conflict.
+Packages, shells, checks, apps, templates, files in `hydraJobs/`, `outputsBuilder`,
+system `specialArgs`, and home `extraSpecialArgs` all receive the `extraArgs` keys. When
+a key clashes with one of purr's own, purr's value is used.
+
+<!-- Source: /modules -->
 
 # Module System
 
-purr discovers modules from the directory layout and exports them as flake module
-outputs. Modules are plain Nix modules; purr supplies the namespace and the project
-lib.
+Modules under `modules/` are exported as `nixosModules`, `darwinModules`, and
+`homeModules`. Each top-level directory gives one attribute, with no nesting, which is
+the shape the flake schema and flake-parts expect. Every wrapper has a fixed `key`. If a
+module is imported along several paths, the module system still evaluates it only once.
 
-## Module discovery
+## From directories to keyed exports
 
-Place modules under `modules/`. The path below the module type directory becomes the
-attribute path:
+```mermaid
+flowchart TD
+  net["nixos/net/ and nixos/net/vpn/"]
+  common["nixos/common/ and shared/common/"]
+  enet["nixosModules.net"]
+  ecommon["nixosModules.common"]
+  def["nixosModules.default"]
+  host["every NixOS host"]
+
+  net --> enet
+  common --> ecommon
+  enet --> def
+  ecommon --> def
+  def --> host
+```
+
+Each export carries a stable `key`. The `default` bundle imports every export, and every
+host imports the bundle. If a host also imports `nixosModules.net` directly, the module
+system sees the same key twice and evaluates it once.
+
+## Discovery
+
+For each immediate subdirectory of `<modulesDir>/<type>/`, `findModules` collects every
+`default.nix` inside it, at any depth. The list is in pre-order. A directory's own
+`default.nix` is listed before those in its subdirectories, and siblings are sorted by
+name.
 
 ```
 modules/
-├── nixos/services/openssh/default.nix  → nixosModules.services.openssh
-├── darwin/system/defaults/default.nix  → darwinModules.system.defaults
-├── home/programs/git/default.nix       → homeModules.programs.git
-└── shared/users/default.nix            → nixos + darwin (shared)
+├── nixos/
+│   ├── net/
+│   │   ├── default.nix         → nixosModules.net
+│   │   ├── firewall.nix        (helper, not discovered)
+│   │   └── vpn/default.nix     → also imported by nixosModules.net
+│   └── common/default.nix      → nixosModules.common
+├── shared/
+│   └── common/default.nix      → nixosModules.common and darwinModules.common
+├── darwin/
+│   └── dock/default.nix        → darwinModules.dock
+└── home/
+    └── git/default.nix         → homeModules.git
 ```
+
+* Only files named `default.nix` are picked up. Any other `.nix` file is a helper, and a
+  `default.nix` has to import it.
+* If a top-level directory has no `default.nix` anywhere inside, it produces no export.
+* `discoverModules` walks every directory listed for a kind, in `moduleTypes` order,
+  joins the paths found under the same name, and drops repeats with `lib.unique`. That
+  is how `nixos/common/` and `shared/common/` both end up in `nixosModules.common`.
+
+:::warning[Do not import nested directories by hand]
+Nested `default.nix` files are already part of the group. If the parent `default.nix`
+also has `./vpn` in its `imports`, the module system sees the same file a second time
+under another identity and evaluates it twice. The usual result is an error about a
+duplicate option declaration or conflicting definitions.
+:::
 
 ### Module types
 
-The default mapping decides which subdirectories go to which flake outputs:
+`moduleTypes` maps each output kind to the subdirectories it reads:
 
-| Output | Directories |
-|--------|-------------|
-| `nixosModules` | `nixos/`, `shared/` |
-| `darwinModules` | `darwin/`, `shared/` |
-| `homeModules` | `home/` |
+| Kind | Default directories | Output |
+|---|---|---|
+| `nixos` | `nixos/`, `shared/` | `nixosModules` |
+| `darwin` | `darwin/`, `shared/` | `darwinModules` |
+| `home` | `home/` | `homeModules` |
 
-Change it with `moduleTypes`:
+If you set `moduleTypes`, your value replaces the default as a whole. List every kind
+you want to keep:
 
 ```nix
 moduleTypes = {
-  nixos = ["nixos" "shared" "container" "nixos-musl"];
+  nixos = [ "nixos" "shared" "nixos-musl" ];
+  darwin = [ "darwin" "shared" ];
+  home = [ "home" ];
 };
 ```
 
-A directory is included only if it exists. Modules from all listed directories are
-merged into the same output tree.
+Only `nixos`, `darwin`, and `home` turn into flake outputs and get imported by hosts and
+homes. A listed directory that does not exist is skipped.
 
-## Namespace
+## Export shapes and keys
 
-When `namespace` is set, each module receives it as a parameter. Options stay under
-`config.<namespace>.*`:
+Each top-level name gives one export:
+
+| Discovered files | Export | `key` |
+|---|---|---|
+| One `default.nix` | The wrapped module | `purr:<namespace>:<path>` |
+| Several `default.nix` | A group that imports each wrapped file | `purr:<namespace>:group:<type>:<name>` |
+| Generated `default` | A bundle that imports every export | `purr:<namespace>:bundle:<type>:default` |
+
+All keys come from `mkModuleKey { namespace, id }`. With `namespace = null` the
+namespace segment is empty, as in `purr::bundle:nixos:default`. Keys from two different
+namespaces cannot collide.
+
+purr wraps modules when `namespace` is set or the project has a `lib/`. If neither is
+true, a one-file export is the bare path, and the module system uses that path as its
+identity. Groups and the `default` bundle always have a key.
+
+:::details[Why the key sits only on the outer wrapper]
+A wrapped path module looks like `{ _file; key; imports = [ <wrapped function> ]; }`.
+The module system removes duplicates by running `builtins.genericClosure` over `key`.
+Suppose the module returned by the inner function carried the outer key as well. The
+module system would think it had already seen it, and would drop its `options` and
+`config` with no error. That is why purr sets `key` on the outer attrset and nowhere
+else.
+:::
+
+### What a wrapped module receives
+
+`wrapModule` fills each argument the module asks for from the module system. If an
+argument is missing there, it reads `config._module.args`, so arguments such as `user`
+still work. Three arguments are always set by purr:
+
+* `inputs` comes from the flake that defines the module. A module can use its own
+  flake's inputs even after another flake imports it.
+* `namespace` is the defining flake's namespace.
+* `lib` is the consumer's `lib` plus the project lib, merged with `lib.extend`. The
+  namespace stays in place if something calls `extend` again later. When `lib` has no
+  `extend`, purr merges with `//`.
+
+Attrset modules keep their own fields. purr wraps the entries in their `imports` and
+removes duplicates by key.
+
+### Exported modules outside purr
+
+Hosts and homes that purr builds get a `purr` argument with host metadata. Flakes that
+import your exported modules without purr do not have it. Give the argument a default
+and the module evaluates in both places:
 
 ```nix
-{ config, lib, namespace, ... }@args:
+# modules/nixos/net/default.nix
+{ lib, purr ? { }, ... }:
 let
-  cfg = config.${namespace}.my-module;
+  host = purr.meta.host or "localhost";
 in
 {
-  options.${namespace}.my-module.enable = lib.mkEnableOption "my module";
-  config = lib.mkIf cfg.enable { ... };
+  networking.hostName = lib.mkDefault host;
 }
 ```
 
-The namespace wrapper also injects the defining flake's `inputs` and the merged lib,
-so modules can use `lib.<namespace>.*` without an extra import.
+When a module declares `purr ? { }` and there is no `purr` special argument, the wrapper
+leaves the argument out so that the default applies. It does not fall back to
+`config._module.args.purr`, which would fail outside purr and recurse inside `imports`.
+A module written as `args: ...` can read `args.purr or { }` the same way.
+
+A module that takes `purr` without a default still needs it. Outside purr, pass it
+through `specialArgs`, for example `specialArgs.purr.meta = { host = "server"; }`.
+
+## The `default` bundle
+
+Each kind has a generated `default` export that imports all the others. It exists even
+when the kind has no modules yet. Create `modules/<type>/default/` to use your own
+module in its place.
+
+```nix
+# consumer flake
+{ inputs, ... }:
+{
+  imports = [ inputs.myflake.nixosModules.default ];
+}
+```
+
+Inside the same project, each host and home imports `extraModules.<type>` first and the
+`default` bundle second. Every discovered module is therefore already imported, and you
+do not have to list them.
+
+`bundleModules` and `bundleExtraModules` control whether `extraModules` go inside the
+bundle:
+
+| `bundleModules` | `bundleExtraModules` | `default` bundle contains | Hosts and homes import |
+|---|---|---|---|
+| `false` (default) | any | discovered modules | `extraModules.<type>`, then `default` |
+| `true` | `true` (default) | discovered modules and `extraModules.<type>` | `default` |
+| `true` | `false` | discovered modules | `extraModules.<type>`, then `default` |
+
+## Disabling a module
+
+Because keys do not change, a host or a consuming flake can remove an exported module
+with `disabledModules`. What you pass depends on the front-end. flake-parts types
+`flake.nixosModules.<name>` as `types.deferredModule`, and that type wraps the value in
+`{ _file; imports = [ ... ]; }` without a key.
+
+:::code-group
+```nix [mkFlake]
+# systems/x86_64-linux/server/default.nix
+{ inputs, ... }:
+{
+  # Exports are the raw keyed modules.
+  disabledModules = [ inputs.self.nixosModules.net ];
+}
+```
+
+```nix [flake-parts]
+# systems/x86_64-linux/server/default.nix
+{ inputs, ... }:
+{
+  # Unwraps the deferredModule wrapper down to purr's keys.
+  disabledModules = inputs.purr.lib.moduleKeys inputs.self.nixosModules.net;
+}
+```
+:::
+
+`moduleKeys` steps through wrappers that hold nothing but `_class`, `_file`, and a
+non-empty `imports`. It returns the `{ key = ...; }` attrsets or paths it finds, with
+repeats removed. If it reaches a module that has neither a key nor a path, it throws.
+Otherwise part of the module could stay enabled without anyone noticing.
+
+:::tip
+Call `inputs.purr.lib.moduleKeys`. Do not use `purr.lib` for this. In host and home
+modules, the `purr` argument holds purr's metadata, and in homes `purr.lib` is the
+merged project lib.
+:::
+
+## Namespace
+
+With `namespace` set, every module gets it as an argument. Put your options under
+`config.<namespace>.*`:
+
+```nix
+# modules/nixos/net/default.nix
+{ config, lib, namespace, ... }:
+let
+  cfg = config.${namespace}.net;
+in
+{
+  options.${namespace}.net.enable = lib.mkEnableOption "network defaults";
+  config = lib.mkIf cfg.enable { networking.firewall.enable = true; };
+}
+```
 
 ## Module arguments
 
-Auto-discovered modules receive different arguments depending on their directory:
+Arguments depend on where the file lives:
 
 | Directory | Arguments |
-|-----------|-----------|
+|---|---|
 | `lib/` | `{ lib, inputs, namespace }` |
-| `modules/` | `{ config, options, lib, pkgs, namespace, ... }` |
-| `packages/` | `{ inputs, system, namespace, lib, pkgs, ... }` |
-| `legacyPackages/` | `{ inputs, system, namespace, lib, pkgs, ... }` |
-| `shells/` | `{ inputs, system, namespace, lib, pkgs, ... }` |
-| `checks/` | `{ inputs, system, namespace, lib, pkgs, ... }` |
-| `apps/` | `{ inputs, system, namespace, lib, pkgs, ... }` |
-| `formatters/` or `formatter/` | `{ inputs, system, namespace, lib, pkgs, ... }` |
+| `modules/` | The consumer's module arguments. Wrapped modules also get `inputs`, `namespace`, and the extended `lib` |
+| `packages/`, `legacyPackages/`, `shells/`, `checks/`, `apps/`, `formatters/` | Every attribute of `pkgs`, plus `{ pkgs, system, lib, inputs, namespace }` |
+| `hydraJobs/` | `{ pkgs, system, lib, inputs, namespace }` |
 | `overlays/` | `final: prev:` |
-| `templates/` | `{ inputs, namespace, lib, ... }` |
-| `systems/` | `{ config, options, lib, pkgs, purr, host, namespace, system, inputs, ... }` |
-| `homes/` | `{ config, options, lib, pkgs, purr, user, host, namespace, system, inputs, ... }` |
+| `templates/` | `{ lib, inputs, namespace }` (no `pkgs`) |
+| `systems/` | Module arguments plus `{ lib, inputs, namespace, purr, system, host }` |
+| `homes/` (standalone) | Module arguments plus `{ lib, inputs, namespace, purr, system, host, user }` |
+| `homes/` (bridged) | Module arguments plus `{ inputs, namespace, purr, system, host }`. `user` arrives through `_module.args` |
+| `meta.nix` | Auto meta plus `{ host, inputs, lib, namespace, extraArgs }` |
 
-`lib` in `packages/`, `legacyPackages/`, `shells/`, `checks/`, `apps/`, and
-`formatters/` is the merged lib, including the project lib under
-`lib.<namespace>.*`. `systems/` and `homes/` receive `purr` through `specialArgs`
-and `extraSpecialArgs`. See [Systems & Homes](/systems-homes#purr-metadata) for the
-shape of `purr`.
+The `extraArgs` keys are passed to every row except `lib/`, `overlays/`, `modules/`, and
+`meta.nix`. If a key clashes, purr's value is used. The `purr` argument is described in
+[Systems & Homes](/systems-homes#purr-metadata).
 
-Discovered packages are registered in `pkgs` by default (`packagesToPkgs = true`) and
-the whole `pkgs` set is passed to per-system modules. A package can therefore depend
-on a sibling package by name: `{ hello, ... }: hello.override { ... }`. This applies
-to per-system modules, not to NixOS or home modules, which use `pkgs.<name>`. See
-[Packages](/mkflake#packages).
+Per-system files receive every attribute of `pkgs` as an argument. A package can
+therefore take a sibling package by name: `{ hello, ... }: hello.override { ... }`. NixOS
+and Home Manager modules use `pkgs.<name>`. See [Packages](/mkflake#packages).
 
-## Custom lib
+## Project lib
 
-Create a `lib/` directory under `src` to share functions across modules:
+If `src` has a `lib/` directory, its contents are merged into `lib` for every module,
+package, shell, check, app, template, formatter, and host:
 
 ```nix
 # lib/default.nix
 { lib, inputs, namespace }:
 {
-  keys = import ./keys.nix { inherit lib inputs namespace; };
-  utils = import ./utils.nix { inherit lib inputs namespace; };
+  mkPort = n: { port = n; open = true; };
 }
 ```
 
-The functions are available as `lib.<namespace>.*` in modules, packages, shells,
-checks, apps, templates, formatters, and legacy packages:
+```nix
+# lib/keys/default.nix
+{ lib, ... }:
+{
+  generate = hosts: lib.concatMapStringsSep "\n" (h: "${h.name} ${h.key}") hosts;
+}
+```
 
 ```nix
 # packages/known-hosts/default.nix
 { pkgs, lib, namespace, ... }:
-let
-  inherit (lib.${namespace}) keys;
-in
-pkgs.writeText "known-hosts" (keys.generate { ... })
+pkgs.writeText "known-hosts" (lib.${namespace}.keys.generate [ ])
 ```
 
-Subdirectories nest by default (`lib.<namespace>.keys.foo`). Set `flattenLib = true`
-to merge all submodules directly under the namespace (`lib.<namespace>.foo`). When
-`namespace` is `null`, the lib is merged at the top level of `lib`.
+* purr imports each `default.nix` under `lib/`. A file that is a function is called with
+  `{ inputs, namespace, lib }`. That `lib` already holds the project lib being built, so
+  files can use each other's definitions, lazily. A file that is an attrset is used as
+  written.
+* Subdirectories become nested attributes. `lib/keys/default.nix` is
+  `lib.<namespace>.keys`. With `flattenLib = true`, all files are merged straight into
+  `lib.<namespace>`, and a later path overrides an earlier one.
+* `lib/default.nix` at the root can sit next to subdirectory files.
+* If `namespace` is `null`, the project lib goes into the top level of `lib`.
 
-A root `lib/default.nix` and subdirectory modules can coexist. The root module is
-imported separately by `buildImportedPurrLib`; subdirectory modules are collected by
-`findModulesLib`.
-
-## Default module bundle
-
-A `default` module that imports all discovered sub-modules is generated for
-`nixosModules`, `darwinModules`, and `homeModules`. It is skipped when a discovered
-module set or `extraModules` already defines `default`:
-
-```nix
-{ imports = [ inputs.myflake.nixosModules.default ]; }
-```
-
-`bundleModules` (default `false`) controls whether `extraModules` are folded into the
-bundle. Set `bundleModules = true` to include them, and `bundleExtraModules = false`
-to bundle only the auto-discovered modules.
+Other flakes can use the project lib through the `lib.<namespace>` output, or `lib`
+when there is no namespace.
 
 ## Extra modules
 
-Inject modules from other flakes:
+`extraModules` adds modules from other flakes to every host and home of a kind:
 
 ```nix
 extraModules = {
   nixos = [
-    inputs.my-extra-modules.nixosModules.default
     inputs.disko.nixosModules.default
+    inputs.sops-nix.nixosModules.sops
   ];
+  home = [ inputs.my-home-modules.homeModules.default ];
 };
 ```
+
+purr does not wrap these modules. They are not exported either, unless `bundleModules`
+puts them in the `default` bundle.
+
+<!-- Source: /directory-structure -->
 
 # Directory Structure
 
-purr resolves each directory under the project `src` path. Most directories are
-optional; a directory is used when it exists.
+purr looks up each output directory under the project `src`. A missing directory means
+that output is not produced. Discovery works on paths alone. A file is imported only
+when an output that depends on it is read.
 
-```
-src/
-├── lib/                              # Project library (auto-detect: "lib")
-│   ├── default.nix                   #   { lib, inputs, namespace }: returns an attrset
-│   ├── keys/
-│   │   └── default.nix               #   nested → lib.<namespace>.keys
-│   └── utils/
-│       └── default.nix               #   nested → lib.<namespace>.utils
-│                                     #   flattenLib = true → lib.<namespace>
-│
-├── modules/                          # NixOS/darwin/home modules
-│   ├── nixos/                        #   → nixosModules
-│   ├── darwin/                       #   → darwinModules
-│   ├── home/                         #   → homeModules
-│   └── shared/                       #   → merged into nixos + darwin
-│
-├── packages/                         # Per-system packages (auto-detect: "packages")
-│   │                                 #   also registered into pkgs.<name> (packagesToPkgs)
-│   ├── known-hosts/
-│   │   └── default.nix               #   → packages.<system>.known-hosts, pkgs.known-hosts
-│   ├── match-blocks/
-│   │   └── default.nix               #   → packages.<system>.match-blocks, pkgs.match-blocks
-│   └── by-name/                      #   Optional by-name layout (packagesByName = true)
-│       └── co/
-│           └── cowsay/
-│               └── package.nix       #   → packages.<system>.cowsay, pkgs.cowsay
-│
-├── legacyPackages/                   # Per-system legacy packages (auto-detect: "legacyPackages")
-│   ├── hello/
-│   │   └── default.nix               #   → legacyPackages.<system>.hello
-│   └── by-name/                      #   Optional by-name layout (legacyPackagesByName = true)
-│       └── he/
-│           └── hello/
-│               └── package.nix       #   → legacyPackages.<system>.hello
-│
-├── shells/                           # Dev shells (auto-detect: "shells", "devShells")
-│   └── default/
-│       └── default.nix               #   → devShells.<system>.default
-│
-├── checks/                           # Per-system checks (auto-detect: "checks")
-│   └── pre-commit/
-│       └── default.nix               #   → checks.<system>.pre-commit
-│
-├── overlays/                         # Overlays (auto-detect: "overlays")
-│   └── custom/
-│       └── default.nix               #   → overlays.custom
-│
-├── templates/                        # Flake templates (auto-detect: "templates")
-│   └── rust/                         #   non-recursive by default
-│       └── default.nix               #   → templates.rust
-│
-├── apps/                             # Per-system apps (auto-detect: "apps")
-│   └── serve/
-│       └── default.nix               #   → apps.<system>.serve
-│
-├── formatters/                       # Formatter (auto-detect: "formatters", "formatter")
-│   └── default.nix                   #   returns a derivation → formatter.<system>
-│                                     #   e.g. { pkgs, ... }: pkgs.nixfmt-rfc-style
-│
-├── hydraJobs/                        # Custom CI jobs (used when hydraJobs.enable = true)
-│   └── build/
-│       └── hello/
-│           └── default.nix           #   → hydraJobs.build.<system>.hello
-│
-├── systems/                          # auto-detect: "systems", "hosts"
-│   └── x86_64-linux/
-│       ├── server/default.nix        # → nixosConfigurations.server
-│       └── server/meta.nix           #   optional host meta (see Host Meta)
-│                                     #   e.g. { images = ["iso"]; }
-│
-└── homes/                            # auto-detect: "homes"
-    └── x86_64-linux/
-        └── alice@server/default.nix  # → homeConfigurations."alice@server"
-```
+## Layout
 
-Packages under `packages/` are also registered in `pkgs` as `pkgs.<name>`, so any
-per-system module can use them. Disable this with `packagesToPkgs = false`. See
-[Packages](/mkflake#packages).
+:::file-tree
+* +src
+  * flake.nix
+  * +lib → lib.myproject, merged into every module's lib
+    * default.nix → lib.myproject.\* (root attrs)
+    * +keys
+      * default.nix → lib.myproject.keys
+  * +modules
+    * +nixos
+      * +net → nixosModules.net
+        * default.nix
+        * helpers.nix not discovered, import it from default.nix
+        * +vpn
+          * default.nix → grouped into nixosModules.net
+    * +darwin
+      * +dock
+        * default.nix → darwinModules.dock
+    * +shared
+      * +users
+        * default.nix → nixosModules.users and darwinModules.users
+    * +home
+      * +git
+        * default.nix → homeModules.git
+  * +packages
+    * +known-hosts
+      * default.nix → packages.system.known-hosts and pkgs.known-hosts
+    * +by-name
+      * +co
+        * +cowsay
+          * package.nix → only with packagesByName
+  * +legacyPackages
+    * +hello
+      * default.nix → legacyPackages.system.hello
+  * +shells
+    * +default
+      * default.nix → devShells.system.default
+  * +checks
+    * +lint
+      * default.nix → checks.system.lint
+  * +apps
+    * +serve
+      * default.nix → apps.system.serve
+  * +formatters
+    * default.nix → formatter.system
+  * +overlays
+    * +custom
+      * default.nix → overlays.custom
+  * +templates
+    * +rust
+      * default.nix → templates.rust
+  * +hydraJobs
+    * +build
+      * +hello
+        * default.nix → hydraJobs.build.system.hello
+  * +systems
+    * +x86_64-linux
+      * +server
+        * default.nix → nixosConfigurations.server
+        * meta.nix optional host meta
+    * +aarch64-darwin
+      * +macbook
+        * default.nix → darwinConfigurations.macbook
+  * +homes
+    * +x86_64-linux
+      * +alice@server
+        * default.nix → homeConfigurations."alice@server"
+:::
 
-Custom CI jobs live in `hydraJobs/` and are used when `hydraJobs.enable = true`. See
-the [hydraJobs](/hydrajobs) page.
+In the tree, `system` means one entry of `systems`, for example `x86_64-linux`.
 
-## Directory discovery
+## Directory resolution
 
-Each optional directory is resolved from the option value or from the candidate list
-when the option is `null`. `modulesDir` is a name with the default `"modules"`, not an
-auto-detected path.
+Each `<output>Dir` setting takes a directory name. With the default `null`, purr checks
+the candidates below in order and picks the first one present under `src`. If none is
+present, the output is left out.
 
-| Output | Option | Auto-detect candidates |
-|--------|--------|------------------------|
-| Library | `libDir` | `lib/` |
-| Modules | `modulesDir` | `"modules"` (default) |
-| Checks | `checksDir` | `checks/` |
-| Shells | `shellsDir` | `shells/` → `devShells/` |
-| Overlays | `overlaysDir` | `overlays/` |
-| Packages | `packagesDir` | `packages/` |
-| Legacy packages | `legacyPackagesDir` | `legacyPackages/` |
-| Apps | `appsDir` | `apps/` |
-| Templates | `templatesDir` | `templates/` |
-| Formatter | `formatterDir` | `formatters/` → `formatter/` |
-| Systems | `systemsDir` | `systems/` → `hosts/` |
-| Homes | `homesDir` | `homes/` |
-| Hydra jobs | `hydraJobs.dir` | `hydraJobs/` |
+| Output | Setting | Candidates, in order |
+|---|---|---|
+| Project lib | `libDir` | `lib` |
+| Packages | `packagesDir` | `packages` |
+| Legacy packages | `legacyPackagesDir` | `legacyPackages` |
+| Dev shells | `shellsDir` | `shells`, `devShells` |
+| Checks | `checksDir` | `checks` |
+| Apps | `appsDir` | `apps` |
+| Formatter | `formatterDir` | `formatters`, `formatter` |
+| Overlays | `overlaysDir` | `overlays` |
+| Templates | `templatesDir` | `templates` |
+| Systems | `systemsDir` | `systems`, `hosts` |
+| Homes | `homesDir` | `homes` |
+| Hydra jobs | `hydraJobs.dir` | `hydraJobs` |
+| Modules | `modulesDir` | No detection. A plain name that defaults to `"modules"` |
 
-Override any directory with an explicit name:
+To use a different name, set it:
 
-```nix
-# mkFlake
+:::code-group
+```nix [mkFlake]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
-  shellsDir = "myshells";
-  systemsDir = "hosts";
+  shellsDir = "devshells";
+  systemsDir = "machines";
+  hydraJobs.dir = "ci";
 }
+```
 
-# flake-parts
+```nix [flake-parts]
 purr = {
   enable = true;
   src = ./.;
-  shellsDir = "myshells";
-  systemsDir = "hosts";
+  shellsDir = "devshells";
+  systemsDir = "machines";
+  hydraJobs.dir = "ci";
 };
 ```
+:::
 
-# Systems & Homes
+## Discovery rules per directory
 
-purr discovers NixOS and darwin systems from `<arch>-<format>/<name>` and
-home-manager homes from `<arch>-<format>/<user>@<host>`. Only the `linux` and `darwin`
-formats are supported.
+| Directory | Rule |
+|---|---|
+| `modules/<type>/` | Each immediate subdirectory is one export, made of every `default.nix` inside it. Other `.nix` files are skipped |
+| `lib/` | The root `default.nix` and every nested `default.nix`. Nested by directory, or merged flat with `flattenLib = true` |
+| `packages/`, `legacyPackages/`, `shells/`, `checks/`, `apps/` | `<dir>/<name>/default.nix` is output `<name>`. `packages/` and `legacyPackages/` can also read `by-name/<shard>/<name>/package.nix` |
+| `formatters/` | `<dir>/default.nix` only |
+| `overlays/` | `<dir>/<name>/default.nix` is `overlays.<name>` |
+| `templates/` | Immediate subdirectories that hold a `default.nix`. Nested ones too with `templatesRecursive = true` |
+| `hydraJobs/` | `<group>/<job>/default.nix` |
+| `systems/` | `<arch>-<format>/<name>/default.nix`, plus `meta.nix` beside it if present |
+| `homes/` | `<arch>-<format>/<user>@<host>/default.nix` |
 
-## Directory layout
+For systems and homes, `<format>` is `linux` or `darwin`. Any other value throws.
 
-```
-src/
-├── systems/                          # auto-detect: "systems", "hosts"
-│   ├── x86_64-linux/
-│   │   ├── server/default.nix        # → nixosConfigurations.server
-│   │   └── laptop/default.nix        # → nixosConfigurations.laptop
-│   └── aarch64-darwin/
-│       └── macbook/default.nix       # → darwinConfigurations.macbook
-│
-├── homes/                            # auto-detect: "homes"
-│   ├── x86_64-linux/
-│   │   ├── alice@server/default.nix  # → homeConfigurations."alice@server"
-│   │   └── bob@server/default.nix    # → homeConfigurations."bob@server"
-│   └── aarch64-darwin/
-│       └── alice@macbook/default.nix # → homeConfigurations."alice@macbook"
-```
-
-## Output mapping
-
-| Format in directory name | Flake output key | Builder |
-|---|---|---|
-| `linux` | `nixosConfigurations.<name>` | `nixosSystem` |
-| `darwin` | `darwinConfigurations.<name>` | `darwinSystem` |
-
-## Home auto-linking
-
-Homes named `<user>@<host>` are linked to the matching system. When `home-manager`
-(or `homeManager`) is available as an input, building `nixosConfigurations.server`
-includes every home with the `@server` suffix:
+Per-system files (`packages/`, `legacyPackages/`, `shells/`, `checks/`, `apps/`,
+`formatters/`, and `hydraJobs/`) get a `system` argument with the system string purr is
+building for. Reading it does not evaluate `pkgs`. Use it instead of `pkgs.system`, which
+nixpkgs has deprecated:
 
 ```nix
-# homes/x86_64-linux/alice@server/default.nix
-{ pkgs, ... }: {
-  home.packages = [ pkgs.neovim ];
-  programs.git.enable = true;
+# shells/default/default.nix
+{ inputs, pkgs, system, ... }:
+pkgs.mkShell {
+  packages = [ inputs.agenix.packages.${system}.default ];
 }
 ```
 
-The home is added through `home-manager.users.alice` in the host's NixOS
-configuration. For every linked home, purr also:
+See [Per-system arguments](/mkflake#per-system-arguments) for the details.
 
-* sets `home-manager.useGlobalPkgs` and `home-manager.useUserPackages` to
-  `mkDefault true`
-* creates `users.users.<name>` (`isNormalUser = mkDefault true`) for non-root users on
-  Linux hosts
-* passes the username as `_module.args.user` and injects `home.username` and
-  `home.homeDirectory` as defaults
+### Module grouping
 
-## Building images
+Exports are one level deep. `modules/nixos/services/openssh/default.nix` belongs to
+`nixosModules.services`. There is no `nixosModules.services.openssh`. If you want
+`openssh` as its own export, move it to `modules/nixos/openssh/`. More in
+[Module System](/modules#discovery).
 
-purr does not use special format directories such as `x86_64-iso`. nixpkgs 25.05 and
-later imports `image/images.nix` by default, so every NixOS configuration exposes
-`system.build.images`. Put the system under `systems/<arch>-linux/` and build an image
-from it:
+### by-name layout
 
-```bash
-# ISO image
-nix build .#nixosConfigurations.server.config.system.build.images.iso
+Set `packagesByName = true` and `packages/by-name/<shard>/<name>/package.nix` becomes
+`packages.<system>.<name>`. The shard is the first two characters of the name.
+`validateByName` lists packages filed under the wrong shard or missing `package.nix`:
 
-# QEMU qcow2 image (EFI)
-nix build .#nixosConfigurations.server.config.system.build.images.qemu-efi
-
-# Raw disk image
-nix build .#nixosConfigurations.server.config.system.build.images.raw
-
-# DigitalOcean image
-nix build .#nixosConfigurations.server.config.system.build.images.digital-ocean
-
-# Amazon EC2 AMI
-nix build .#nixosConfigurations.server.config.system.build.images.amazon
+```nix
+inputs.purr.lib.validateByName ./. "packages"
+# => [ ]
+# => [ { name = "badshard"; shard = "xx"; error = "shard mismatch: ..."; } ]
 ```
 
-### Short `images.<host>.<format>` output
+<!-- Source: /systems-homes -->
 
-Declare the formats for a Linux host in its [host meta](/meta), either in `meta.nix`
-or in `hosts.<name>.meta`. purr then exposes a top-level
-`images.<host>.<format>` output:
+# Systems & Homes
+
+Hosts live at `<arch>-<format>/<name>` and become NixOS or nix-darwin configurations.
+Home Manager homes live at `<arch>-<format>/<user>@<host>`. If `<host>` is one of the
+discovered systems, the home is added to that host through Home Manager's NixOS or
+Darwin module. A home is also built on its own as a `homeConfigurations` entry whenever
+a Home Manager input resolves for it.
+
+## Layout
+
+```
+src/
+├── systems/                           # or hosts/
+│   ├── x86_64-linux/
+│   │   ├── server/default.nix         → nixosConfigurations.server
+│   │   └── server/meta.nix            optional host meta
+│   └── aarch64-darwin/
+│       └── macbook/default.nix        → darwinConfigurations.macbook
+└── homes/
+    ├── x86_64-linux/
+    │   ├── alice@server/default.nix   → homeConfigurations."alice@server"
+    │   └── bob@server/default.nix     → homeConfigurations."bob@server"
+    └── aarch64-darwin/
+        └── alice@macbook/default.nix  → homeConfigurations."alice@macbook"
+```
+
+| Format | Output | Builder |
+|---|---|---|
+| `linux` | `nixosConfigurations.<name>` | `lib.nixosSystem` from the host's `nixpkgs` role |
+| `darwin` | `darwinConfigurations.<name>` | `lib.darwinSystem` from the host's `nix-darwin` role |
+
+If a darwin host cannot resolve a `nix-darwin` (or `darwin`) input, evaluation throws.
+The message tells you to add the input or set `meta.roles.nix-darwin`.
+
+## Meta, roles, and the Home Manager bridge
+
+```mermaid
+flowchart TD
+  meta["meta and roles"]
+  host["host: server"]
+  home["home: alice@server"]
+  bridge["Home Manager bridge"]
+  sys["nixosConfigurations.server"]
+  standalone["homeConfigurations"]
+
+  meta --> sys
+  host --> sys
+  home --> bridge
+  bridge --> sys
+  meta --> standalone
+  home --> standalone
+```
+
+In the diagram, the host is `systems/x86_64-linux/server` and the home is
+`homes/x86_64-linux/alice@server`. The home is linked into the host and also built on its
+own as `homeConfigurations."alice@server"`.
+
+purr reads host meta from files and flake-level settings before it evaluates any
+system. A host's roles and linked homes are known without looking at its configuration.
+[Host Meta](/meta) covers this in detail.
+
+## What a host imports
+
+Each host is evaluated with these modules, in this order:
+
+| # | Module | Purpose |
+|---|---|---|
+| 1 | `networking.hostName = mkDefault <name>` | Only when `autoInject = true` |
+| 2 | `nixpkgs.config` and `nixpkgs.overlays` | `nixpkgsConfig` and the shared overlays, at default priority |
+| 3 | `purrUsersOptionModule` | Declares `purr.users.<user>.homeConfig` |
+| 4 | Unlinked-users check | Warns when `purr.users.<user>` has no linked home |
+| 5 | `extraModules.<kind>` and the `default` bundle | All discovered modules of that kind |
+| 6 | `systems/<arch>-<format>/<name>/default.nix` | The host's own module |
+| 7 | Home Manager bridge | Only if the host has at least one linked home |
+
+purr sets `nixpkgs.config` and `nixpkgs.overlays` at default priority, not at
+`mkDefault`. If the host sets `nixpkgs.config` too, the two are deep-merged. Overlays
+from the host are appended after purr's. To replace either one, use `lib.mkForce`.
+
+## Linking homes
+
+The home `<user>@<host>` links to the discovered system called `<host>`. The two do not
+need to be in the same `<arch>-<format>` directory. The host also needs a Home Manager
+input, from one of these:
+
+* `meta.roles.home-manager`, naming a key in the effective inputs.
+* A `home-manager` (or `homeManager`) key in the effective inputs.
+
+A host with `roles.home-manager` in its meta links its homes even if the flake has no
+default `home-manager` input. If the role names an input that does not exist, purr
+throws.
 
 ```nix
 # systems/x86_64-linux/server/meta.nix
 {
-  images = [ "iso" "qemu" ];
+  roles.home-manager = "home-manager-stable";
 }
 ```
 
-```bash
-nix build .#images.server.iso
-nix build .#images.server.qemu
-```
+### What the bridge adds
 
-This output exists whether or not hydraJobs is enabled. When `hydraJobs.systems` is
-set, it also filters the `images` output. When hydraJobs is enabled, the same
-declarations are mirrored as `hydraJobs.images.<host>.<format>`.
+`mkHomeManagerBridge` adds the following to a host with linked homes:
 
-### Image-only hosts
+1. `purrUsersOptionModule`, a second time. It has a key, so the module system drops the
+   copy every host already imports.
+2. Home Manager's `nixosModules.home-manager` or `darwinModules.home-manager`.
+3. `home-manager.useGlobalPkgs` and `home-manager.useUserPackages`, both set to
+   `mkDefault true`.
+4. `home-manager.extraSpecialArgs`, containing `extraArgs`, `inputs`, `namespace`,
+   `system`, `host`, and `purr`.
+5. `home-manager.users.<user>.imports`, in this order: `extraModules.home` and
+   `homeModules.default`, then `purr.users.<user>.homeConfig`, then `_module.args.user`
+   with `mkDefault` values for `home.username` and `home.homeDirectory`, then the home's
+   `default.nix`.
+6. On Linux, `users.users.<user>.isNormalUser = mkDefault true` for each linked user
+   other than root.
 
-On Linux, a host that declares `images` in its meta is an image-only recipe by default.
-It is excluded from `nixosConfigurations` and `darwinConfigurations`, and from the
-hydraJobs config groups. Its `system.build.toplevel` is never evaluated, so it cannot
-be deployed with `nixos-rebuild`. Use this for hosts such as installer ISOs that have
-no root file system:
+## `purr.users.<user>.homeConfig`
+
+All NixOS and nix-darwin hosts declare `purr.users`, with or without Home Manager. Any
+module on the host can pass a Home Manager module to a linked user:
 
 ```nix
-# systems/x86_64-linux/installer/meta.nix
+# modules/nixos/desktop/default.nix
+{ config, lib, pkgs, ... }:
 {
-  images = [ "iso" ];
+  purr.users.alice.homeConfig = {
+    home.packages = [ pkgs.firefox ];
+    programs.git.enable = true;
+  };
 }
 ```
 
-`installer` does not appear in `nixosConfigurations`, but
-`nix build .#images.installer.iso` works. Meta is read from `meta.nix` before nixpkgs
-or home-manager is evaluated, and the image derivations stay lazy.
+`homeConfig` has the type `types.deferredModule`. Whatever you put there is treated like
+one more entry in the `imports` of the Home Manager evaluation:
 
-To keep a host deployable and build images from it, set `deployable = true`:
+:::code-group
+```nix [Several definitions]
+# modules/nixos/git/default.nix
+{ purr.users.alice.homeConfig.programs.git.enable = true; }
+
+# modules/nixos/shell/default.nix
+{ purr.users.alice.homeConfig.programs.zsh.enable = true; }
+```
+
+```nix [Function form]
+{
+  # Receives Home Manager's module arguments, including osConfig.
+  purr.users.alice.homeConfig = { pkgs, osConfig, ... }: {
+    home.packages = [ pkgs.htop ];
+    home.sessionVariables.HOST = osConfig.networking.hostName;
+  };
+}
+```
+
+```nix [imports and mkIf]
+{ config, lib, ... }:
+{
+  purr.users.alice.homeConfig = {
+    imports = [ ./alice-desktop.nix ];
+    programs.kitty.enable = lib.mkIf config.services.xserver.enable true;
+    home.sessionVariables.EDITOR = lib.mkDefault "nvim";
+  };
+}
+```
+:::
+
+* `lib.mkDefault` and `lib.mkForce` inside `homeConfig` act on Home Manager options. They
+  are weighed against the home's own `default.nix` in the normal way.
+* Plain values from `homeConfig` and from the home module have the same priority. If
+  both set an option that cannot merge, you get a conflict. Wrap one of them in
+  `lib.mkDefault`.
+* The order of entries in `home-manager.users.<user>.imports` has no effect on priority.
+
+:::warning[Unlinked users]
+If a host sets `purr.users.<user>` and `<user>` has no linked home on that host, purr
+adds this to `warnings`:
+`purr.users.<user> is configured on host '<host>', but no matching home was linked for '<user>'; its homeConfig is ignored`.
+:::
+
+## Standalone and bridged homes
+
+One `homes/<arch>-<format>/<user>@<host>/default.nix` may be evaluated twice. Once as
+`homeConfigurations."<user>@<host>"`, and once inside the host if it is linked. The
+arguments are not the same in both cases:
+
+| | Standalone home | Bridged home |
+|---|---|---|
+| Built by | `homeManagerConfiguration` | Home Manager's NixOS or Darwin module |
+| `pkgs` | nixpkgs from the host's `nixpkgs` role, with purr's config and overlays | The host's `pkgs`, as long as `useGlobalPkgs` is `true` |
+| `lib` argument | The flake-wide merged lib, with `lib.hm` | Home Manager's own `lib` |
+| `purr.lib` | Merged lib with `lib.hm`, based on the host's `nixpkgs` role | Same |
+| `purr.meta` | `user`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system` | The same keys except `user` |
+| `purr.systemMeta` | Full meta of the host in `<user>@<host>`, or `null` | Full meta of the host |
+| `purr.systemMetas` | Meta of every host | Meta of every host |
+| `user` | `extraSpecialArgs` | `_module.args.user` |
+| `home.username`, `home.homeDirectory` | `mkDefault`, only with `autoInject` | Always `mkDefault` |
+
+:::info[Portable home modules]
+A bridged home gets `user` from `_module.args`, which is part of the configuration being
+evaluated. You can use it in option values. You cannot use it in `imports` or in a
+top-level `assert`, because those run before `config` exists. If a module has to work
+in both kinds of home, read `user` only inside option values, or use
+`config.home.username`.
+:::
+
+purr does not pass `lib` to bridged homes. Home Manager evaluates them with
+`types.submoduleWith`, and overriding `lib` there loses `lib.hm`. Use `purr.lib` to get
+the project lib. It works in both kinds of home:
+
+```nix
+# homes/x86_64-linux/alice@server/default.nix
+{ pkgs, purr, ... }:
+{
+  home.packages = [ pkgs.neovim ];
+  home.file.".hosts".text = purr.lib.myproject.keys.generate [ ];
+  programs.git.enable = purr.systemMeta != null;
+}
+```
+
+## `purr` metadata
+
+### System modules
+
+| Field | Description |
+|---|---|
+| `purr.meta` | The host's merged meta: auto keys, `images`, `deployable`, `roles`, and your own keys. See [Host Meta](/meta) |
+| `purr.systemMetas` | `{ <host> = meta; }` for every discovered host, this one included |
+
+```nix
+# systems/x86_64-linux/server/default.nix
+{ purr, ... }:
+{
+  nixpkgs.hostPlatform = purr.meta.system;           # "x86_64-linux"
+  services.nginx.enable = purr.meta.tier == "prod";  # custom meta key
+  networking.extraHosts =
+    "${purr.systemMetas.workstation.ip} workstation";  # custom key of another host
+}
+```
+
+### Home modules
+
+| Field | Description |
+|---|---|
+| `purr.meta` | Home meta, as in the table above |
+| `purr.systemMeta` | Merged meta of the host in `<user>@<host>`. `null` if no such host exists |
+| `purr.systemMetas` | The same map that system modules get |
+| `purr.lib` | The merged project lib, with `lib.hm` |
+
+Reading `purr.systemMetas.<other>` does not evaluate that host's configuration.
+
+## Auto-injection
+
+| Context | Injected with `mkDefault` | Controlled by |
+|---|---|---|
+| Every host | `networking.hostName = <name>` | `autoInject` |
+| Standalone homes | `home.username`, `home.homeDirectory` | `autoInject` |
+| Bridged homes | `home.username`, `home.homeDirectory`, `_module.args.user` | Always |
+| Linux hosts with linked homes | `users.users.<user>.isNormalUser = true` (non-root) | Always |
+
+`home.homeDirectory` is `/home/<user>` on Linux and `/Users/<user>` on Darwin. The `root`
+user gets `/root` on Linux and `/var/root` on Darwin, which is where each system keeps
+root's home. This applies to standalone and bridged homes, so
+`homes/<arch>-<format>/root@<host>` works without setting `home.homeDirectory` yourself.
+
+## Building images
+
+On nixpkgs 25.05 and later, every NixOS configuration has `system.build.images`:
+
+```bash
+nix build .#nixosConfigurations.server.config.system.build.images.iso
+nix build .#nixosConfigurations.server.config.system.build.images.qemu-efi
+```
+
+List formats in the host's meta and they also appear under a short top-level output:
 
 ```nix
 # systems/x86_64-linux/server/meta.nix
@@ -1125,14 +1663,28 @@ To keep a host deployable and build images from it, set `deployable = true`:
 }
 ```
 
-`deployable` is a host meta key, not a system option. A host is deployable by default
-when `images` is empty, or when the host is darwin. On Linux, declaring `images`
-without `deployable = true` makes the host image-only.
+```bash
+nix build .#images.server.iso
+```
 
-### Available image formats
+### Image-only hosts
 
-These formats come from nixpkgs `image/images.nix`:
+A Linux host with `images` and without `deployable = true` only produces images. It does
+not appear in `nixosConfigurations` or in the hydraJobs configuration groups, and its
+`system.build.toplevel` is never evaluated. Installer ISOs, which have no root file
+system, are the typical case:
 
+```nix
+# systems/x86_64-linux/installer/meta.nix
+{ images = [ "iso" ]; }
+```
+
+Here `nix build .#images.installer.iso` builds, and `nixosConfigurations` has no
+`installer`. Darwin hosts are deployable by default.
+
+If `hydraJobs.systems` is set, it also filters the top-level `images` output.
+
+:::details[Image formats from nixpkgs image/images.nix]
 | Format key | Image type | Format key | Image type |
 |---|---|---|---|
 | `iso` | Bootable ISO 9660 | `proxmox` | Proxmox VE image |
@@ -1148,471 +1700,466 @@ These formats come from nixpkgs `image/images.nix`:
 | `hyperv` | Hyper-V VHDX | `openstack` | OpenStack image |
 | `linode` | Linode image | `openstack-zfs` | OpenStack image with ZFS |
 | `kexec` | Netboot kexec image | `sd-card` | Raspberry Pi / SD card |
+:::
 
-### Different configs for different images
+## Directory options
 
-Put multiple systems under `systems/x86_64-linux/` with different names. A minimal
-installer config is a good candidate for an image-only host:
-
-```
-systems/x86_64-linux/
-  ├── production/default.nix   # full server
-  └── installer/default.nix    # minimal ISO config
-```
-
-```nix
-# systems/x86_64-linux/installer/meta.nix
-{
-  images = [ "iso" ];
-}
-```
-
-Then build:
-
-```bash
-nix build .#images.installer.iso
-```
-
-## Namespace bridge (system to home config)
-
-On a host with linked homes, purr defines the option `purr.users`. Setting
-`purr.users.<name>.homeConfig` from any NixOS module forwards that config to
-`home-manager.users.<name>`. The option exists whether or not a `namespace` is set:
-
-```nix
-# systems/x86_64-linux/server/default.nix
-{ config, pkgs, lib, purr, ... }:
-{
-  networking.hostName = purr.meta.name;
-
-  purr.users.alice.homeConfig = {
-    home.packages = [ pkgs.cowsay ];
-    programs.git.userName = "Alice";
-  };
-}
-```
-
-Keys inside `homeConfig` map directly to home-manager option paths
-(`home.packages`, `programs.*`, `services.*`, and so on). The bridge config is
-forwarded as a normal-priority home-manager module. If both the bridge and the home
-module set the same non-mergeable option at normal priority, the module system reports
-a conflict. Use `lib.mkDefault` on one side when the home module should be able to
-override a bridge value.
-
-The bridge is added before the home module in the import list. Import order does not
-change option priority.
-
-## `purr` metadata
-
-Each system and home module receives a `purr` attrset with metadata about the current
-configuration. It is passed through `specialArgs` for systems and `extraSpecialArgs`
-for homes.
-
-### System modules (`specialArgs.purr`)
-
-| Field | Example | Description |
-|---|---|---|
-| `meta` | see [Host Meta](/meta) | Merged host metadata: `name`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system`, `homes`, `images`, `deployable`, `roles`, plus custom keys |
-| `systemMetas` | `{ server = {...}; workstation = {...}; }` | Registry of every discovered host's merged meta, keyed by host name, including the current host |
-
-### Home modules (`extraSpecialArgs.purr`)
-
-| Field | Example | Description |
-|---|---|---|
-| `meta` | `{ user = "alice"; host = "server"; ... }` | Standalone homes: home metadata (`user`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system`). Bridged homes: the host's merged meta, as described in [Host Meta](/meta) |
-| `systemMeta` | see [Host Meta](/meta) | Merged meta of the system named by the home's host, or `null` when no matching system exists. In a bridged home this is the same host meta passed as `meta` |
-| `systemMetas` | `{ server = {...}; ... }` | The same host registry that systems receive |
-| `lib` | `{ hm = {...}; ... }` | The merged namespace lib with home-manager's `lib.hm` extension, also available as `lib` for standalone homes |
-
-Bridged homes receive the host's merged meta as `purr.meta`, so `purr.meta.user` is
-not set there. Use the `user` module argument in home modules that run both
-standalone and bridged.
-
-`purr.lib` is the merged namespace lib with `lib.hm` re-added. It is available in
-both standalone and bridged homes, so `purr.lib.<namespace>.xxx` works from any home
-module. Bridged homes keep home-manager's own evaluation lib and do not receive a
-`lib` override. Standalone homes also receive their evaluation lib as `lib`;
-`purr.lib` follows the home's resolved nixpkgs role.
-
-### Usage
-
-```nix
-# systems/x86_64-linux/server/default.nix
-{ config, pkgs, lib, purr, ... }:
-{
-  networking.hostName = purr.meta.name;              # "server"
-  nixpkgs.hostPlatform = purr.meta.archFormat;       # "x86_64-linux"
-  services.foo.enable = purr.meta.tier == "prod";    # custom meta key
-  services.bar.enable = purr.systemMetas.workstation.tier == "dev";
-}
-```
-
-```nix
-# homes/x86_64-linux/alice@server/default.nix
-{ pkgs, lib, purr, ... }:
-{
-  home.packages = [ pkgs.neovim ];
-  # systemMeta is the meta of "server", or null when not linked to a system
-  programs.git.enable = purr.systemMeta != null;
-}
-```
-
-## Auto-injection
-
-By default (`autoInject = true`), purr injects basic configuration with
-`lib.mkDefault`, so user modules can override it:
-
-| Context | Injected config |
-|---|---|
-| System config | `networking.hostName = <purr.meta.name>` |
-| Home config (linux) | `home.username`, `home.homeDirectory = "/home/<user>"` |
-| Home config (darwin) | `home.username`, `home.homeDirectory = "/Users/<user>"` |
-
-Disable the defaults with `autoInject = false`.
-
-## Usage in mkFlake
-
-```nix
+:::code-group
+```nix [mkFlake]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
-  systemsDir = "systems";   # or "hosts", or null to auto-detect
+  systemsDir = "hosts";
   homesDir = "homes";
 }
 ```
 
-## Usage in flake-parts
-
-```nix
+```nix [flake-parts]
 purr = {
   enable = true;
   src = ./.;
-  systemsDir = "systems";
+  systemsDir = "hosts";
   homesDir = "homes";
 };
 ```
+:::
+
+<!-- Source: /meta -->
 
 # Host Meta
 
-Every system host can carry metadata that purr reads during flake evaluation and
-passes to the host's modules as `purr.meta`. The same data decides which images to
-build and whether the host is exposed as a configuration.
+Each host can have metadata, and purr reads it before evaluating any system. The meta
+decides which images a host builds, whether it shows up as a configuration, and which
+inputs it is built from. Modules see it as `purr.meta`.
 
-## Why host meta
+## Why a separate meta
 
-Host declarations used to live in the host's `default.nix`. purr had to import the
-module with placeholder arguments to read them, which could fail when the module
-touched `config` or `pkgs` at the top level. Host meta is a separate file or config
-value that purr reads directly. The host module is not imported to decide how the
-host is exposed.
+purr has to decide how to expose a host without evaluating it. Host meta comes from a
+`meta.nix` file and from flake-level settings, and both are read directly. purr can list
+images, choose inputs, and link homes without importing the host's `default.nix`.
+Looking up another host in `purr.systemMetas` does not evaluate that host.
 
-## Sources and merge order
+## Merge order
 
-Host meta is merged from up to three sources. Later sources win:
+:::steps
+### Auto-generated keys
 
-1. Auto-generated: `name`, `host`, `arch`, `archFormat`, `format`, `isDarwin`,
-   `isLinux`, `system`, and `homes`. These come from the host's directory path and
-   matched homes.
-2. `meta.nix`: a file next to the host's `default.nix`.
-3. `hosts.<name>.meta`: flake-level config (`hosts` in `mkFlake`, `purr.hosts` in
-   flake-parts).
+`name`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system`, and
+`homes`. purr computes them from the host's directory and the homes linked to it. They
+are reserved, and any value you set for them is dropped.
 
-The two user sources are deep-merged with `lib.recursiveUpdate`, so a flake-level
-config can override one nested key without replacing the whole attrset.
+### `meta.nix`
 
+An optional file beside the host's `default.nix`. It holds an attrset, or a function
+that takes the auto keys plus `host`, `inputs`, `lib`, `namespace`, and `extraArgs`.
+
+### `hosts.<name>.meta`
+
+Set in the flake: `hosts` (and `hostsMeta`) for `mkFlake`, `purr.hosts` for flake-parts.
+purr deep-merges it over `meta.nix` with `lib.recursiveUpdate`. You can change one
+nested key and the attributes around it stay as they were.
+:::
+
+```mermaid
+flowchart TD
+  file["meta.nix"]
+  flake["hosts.server.meta"]
+  merge["recursiveUpdate"]
+  drop["drop reserved keys, warn once"]
+  derive["derive images and deployable"]
+  auto["auto keys"]
+  meta["purr.meta"]
+
+  file --> merge
+  flake -->|"wins"| merge
+  merge --> drop
+  drop --> derive
+  derive --> meta
+  auto --> meta
 ```
-auto meta -> meta.nix -> hosts.<name>.meta
- (lowest)                  (highest)
-```
+
+The result is `auto // user // { images; deployable; }`. Your values cannot replace an
+auto-generated key.
 
 ## `meta.nix`
 
-Place `meta.nix` next to the host's
-`systems/<arch>-<format>/<name>/default.nix`:
-
 ```
-src/
-└── systems/
-    └── x86_64-linux/
-        └── server/
-            ├── default.nix
-            └── meta.nix          # optional host metadata
+systems/
+└── x86_64-linux/
+    └── server/
+        ├── default.nix
+        └── meta.nix
 ```
 
-### Plain attrset
-
-```nix
+:::code-group
+```nix [Attrset]
 # systems/x86_64-linux/server/meta.nix
 {
   images = [ "iso" "qemu" ];
+  deployable = true;
   tier = "prod";
 }
 ```
 
-### Function
-
-`meta.nix` may also be a function. purr calls it with the auto-generated meta plus
-fixed values. The arguments are bound lazily, so conditions such as
-`if inputs ? nix-darwin then ...` do not force nixpkgs or the module system:
-
-```nix
+```nix [Function]
 # systems/x86_64-linux/server/meta.nix
-{ inputs, lib, arch, ... }:
-assert lib != null;
-if arch == "x86_64" && inputs ? home-manager then
-  {
-    images = [ "iso" "qemu" ];
-    tier = "prod";
-  }
+{ inputs, arch, ... }:
+if arch == "x86_64" && inputs ? nixpkgs-unstable then
+  { roles.nixpkgs = "nixpkgs-unstable"; tier = "edge"; }
 else
-  { images = [ ]; tier = "dev"; }
+  { tier = "stable"; }
 ```
+:::
 
-| Parameter | Description |
+The function's arguments are lazy. A condition on `inputs` or `lib` does not force
+nixpkgs or evaluate any module.
+
+| Argument | Description |
 |---|---|
-| `inputs` | The flake inputs |
-| `lib` | The merged purr lib (nixpkgs lib plus the namespace lib) |
-| `namespace` | The configured namespace, or `null` |
-| `extraArgs` | The configured `extraArgs` |
-| `host` / `name` | Host name |
-| `system` | Full triple, for example `"x86_64-linux"` |
+| `host`, `name` | Host name |
+| `system` | Full system string, for example `"x86_64-linux"` |
 | `arch` | Architecture, for example `"x86_64"` |
 | `archFormat` | Directory name, for example `"x86_64-linux"` |
 | `format` | `"linux"` or `"darwin"` |
-| `isDarwin` / `isLinux` | Platform booleans |
-| `homes` | Matched homes, for example `[{ user = "alice"; host = "server"; }]` |
-| `...` | Extra arguments are accepted but not forced |
+| `isDarwin`, `isLinux` | Platform booleans |
+| `homes` | Linked homes, for example `[ { user = "alice"; host = "server"; } ]` |
+| `inputs` | The raw flake inputs |
+| `lib` | The merged lib, nixpkgs lib plus the project lib |
+| `namespace` | The namespace, or `null` |
+| `extraArgs` | The `extraArgs` attrset as configured |
 
-`pkgs`, `config`, and `options` are not provided. Meta evaluation does not evaluate a
-NixOS or home-manager configuration.
+There is no `pkgs`, `config`, or `options` here.
 
 ## `hosts.<name>.meta`
 
-### mkFlake
-
-```nix
+:::code-group
+```nix [mkFlake]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
-  hosts.server.meta = {
-    tier = "prod";      # deep-merges over meta.nix
+  hosts.server.meta.tier = "prod";
+  # Deep-merged on top of hosts.<name>.meta.
+  hostsMeta.server.roles.nixpkgs = "nixpkgs-unstable";
+}
+```
+
+```nix [flake-parts]
+purr.hosts.server.meta = {
+  tier = "prod";
+  roles.nixpkgs = "nixpkgs-unstable";
+};
+```
+:::
+
+If no `systems/<arch>-<format>/<name>/default.nix` matches the name, purr throws.
+
+## Reserved keys
+
+If `meta.nix` or `hosts.<name>.meta` sets one of these keys, purr drops the value and
+prints one warning for that host.
+
+| Key | Value |
+|---|---|
+| `name`, `host` | Host name |
+| `arch` | Architecture |
+| `archFormat` | Directory name |
+| `format` | `"linux"` or `"darwin"` |
+| `isDarwin`, `isLinux` | Platform booleans |
+| `system` | Full system string |
+| `homes` | Linked homes, as `{ user, host }` records |
+
+## Behaviour keys
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `images` | list of strings | `[ ]` | Image formats for a Linux host. Built as `images.<host>.<format>` and mirrored into hydraJobs |
+| `deployable` | bool | `images == [ ] \|\| isDarwin` | Whether the host is listed in `nixosConfigurations` or `darwinConfigurations` |
+| `roles` | attrs | `{ }` | Input keys for this host. See [roles](/meta#roles) |
+
+A Linux host that sets `images` and leaves `deployable` unset only produces images. See
+[Image-only hosts](/systems-homes#image-only-hosts). On a darwin host, `images` has no
+effect.
+
+## Roles
+
+`meta.roles.<role>` tells a host which key of the effective inputs to use. The effective
+inputs are whatever `inputsFor` returns. Roles have their own attribute, so their names
+never clash with your custom keys.
+
+| Role | Fallback when absent or `null` | Selects |
+|---|---|---|
+| `nixpkgs` | `"nixpkgs"` | `lib.nixosSystem`, the host's merged `lib`, and standalone home `pkgs` |
+| `home-manager` | `"home-manager"`, then `"homeManager"` | Linking, the bridge module, and standalone `homeManagerConfiguration` |
+| `nix-darwin` | `"nix-darwin"`, then `"darwin"` | `lib.darwinSystem` |
+
+```nix
+# systems/x86_64-linux/server/meta.nix
+{
+  roles = {
+    nixpkgs = "nixpkgs-stable";
+    home-manager = "home-manager-stable";
   };
 }
 ```
 
-### flake-parts
+* If a role names a key that the effective inputs do not have, purr throws. Make sure
+  `inputsFor` returns every input a host refers to.
+* purr rebuilds each host's merged `lib` from that host's `nixpkgs` role. Values taken
+  from `lib`, such as `system.nixos.revision`, then agree with the host's `pkgs`.
+* A home takes `roles.nixpkgs` and `roles.home-manager` from the host in its
+  `<user>@<host>` name. With no such host, it uses the fallbacks.
+* `roles.home-manager` is enough on its own to link a host's homes. The flake does not
+  need a default `home-manager` input.
+* Roles affect only what purr builds from. Modules still get the raw `inputs`.
+
+## `purr.meta` in system modules
 
 ```nix
-purr.hosts.server.meta = {
-  tier = "prod";
-};
+# systems/x86_64-linux/server/default.nix
+{ purr, ... }:
+{
+  services.nginx.enable = purr.meta.tier == "prod";
+  system.stateVersion = "25.05";
+}
 ```
 
-Referencing a host that has no matching
-`systems/<arch>-<format>/<name>/default.nix` is an error.
+With the meta shown above, the host gets this `purr.meta`:
 
-## Reserved keys
+```nix
+{
+  name = "server";
+  host = "server";
+  arch = "x86_64";
+  archFormat = "x86_64-linux";
+  format = "linux";
+  isDarwin = false;
+  isLinux = true;
+  system = "x86_64-linux";
+  homes = [ { user = "alice"; host = "server"; } ];
+  images = [ "iso" "qemu" ];
+  deployable = true;
+  roles = { nixpkgs = "nixpkgs-stable"; home-manager = "home-manager-stable"; };
+  tier = "prod";
+}
+```
 
-The auto-generated keys cannot be overridden. Setting one in `meta.nix` or
-`hosts.<name>.meta` emits a warning during flake evaluation and drops the user value.
+`purr.systemMetas` has the merged meta of every discovered host. That includes the
+current host and image-only hosts.
 
-| Reserved key | Auto-generated value |
-|---|---|
-| `name` | Host name |
-| `host` | Host name (alias of `name`) |
-| `arch` | Architecture |
-| `archFormat` | Arch-format directory name |
-| `format` | `"linux"` or `"darwin"` |
-| `isDarwin` / `isLinux` | Platform booleans |
-| `system` | Full triple |
-| `homes` | Matched homes |
+## `purr.meta` in home modules
 
-## Behaviour keys
+In home modules, `purr.meta` has fewer keys. The host's full meta is in
+`purr.systemMeta`:
 
-These keys are consumed by purr:
-
-| Key | Type | Description |
+| | `purr.meta` | `purr.systemMeta` |
 |---|---|---|
-| `images` | list of strings | Image formats to build for a Linux host. Exposed as `images.<host>.<format>`, and as `hydraJobs.images.<host>.<format>` when hydraJobs is enabled. Each format maps to `config.system.build.images.<format>` |
-| `deployable` | bool | Whether the host is exposed in `nixosConfigurations` or `darwinConfigurations`. Defaults to `true` when `images` is empty or the host is darwin |
-| `roles` | attrs | Maps a role name to a key of the effective inputs, for example `roles.nixpkgs = "nixpkgs-stable"`. See [roles](#roles-per-host-inputs) |
+| Standalone home | `user`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system` | Full meta of the host in `<user>@<host>`, or `null` |
+| Bridged home | `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system` | Full meta of the linked host |
 
-A Linux host with `images` and no explicit `deployable` is image-only. It is excluded
-from the configuration outputs and the hydraJobs config groups, so its
-`system.build.toplevel` is not evaluated. See
-[Image-only hosts](/systems-homes#image-only-hosts).
-
-### roles (per-host inputs)
-
-Different hosts can build from different inputs, for example a second nixpkgs or a
-different home-manager. Two pieces work together:
-
-1. `inputsFor` filters or replaces the raw flake inputs into the effective inputs
-   that purr builds from internally. See
-   [mkFlake](/mkflake#per-host-inputs-multi-nixpkgs) or
-   [flake-parts](/flake-parts). Default is the identity.
-2. `meta.roles.<role>` points a host at an effective-input key. The role names
-   (`nixpkgs`, `home-manager`, `nix-darwin`) live under `roles` so they do not collide
-   with custom meta keys. If a role is absent, purr falls back to the conventional
-   input key (`nixpkgs`, `home-manager` or `homeManager`, `nix-darwin` or `darwin`).
+A bridged home has no `user` in `purr.meta`. All users on a host share one
+`home-manager.extraSpecialArgs`, so it cannot hold a per-user value. Use the `user`
+module argument or `config.home.username`. `images`, `deployable`, `roles`, and custom
+keys exist only in `purr.systemMeta`.
 
 ```nix
-# systems/x86_64-linux/server/meta.nix
-{
-  roles.nixpkgs = "nixpkgs-stable";
-  roles."home-manager" = "home-manager-stable";
-  tier = "prod";
-}
-```
-
-Role replacement is internal. It changes which input purr uses to build pkgs, system
-configs, home configs, and the merged lib base. The `inputs` argument that modules
-receive is never modified. Homes inherit their linked system's nixpkgs; unmatched
-homes use the effective-input default. Referencing an input that is missing from the
-effective inputs throws an error.
-
-## `purr.meta`
-
-For system modules, the merged meta is passed through `specialArgs.purr.meta`. The
-home-manager bridge receives the same host meta through `extraSpecialArgs`. It always
-contains the 9 auto-generated keys plus the normalized `images` and derived
-`deployable`, plus any custom keys:
-
-```nix
-# systems/x86_64-linux/server/default.nix
+# homes/x86_64-linux/alice@server/default.nix
 { purr, ... }:
 {
-  networking.hostName = purr.meta.name;     # "server"
-  services.foo.enable = purr.meta.tier == "prod";
-  system.stateVersion = "24.11";
+  # systemMeta is null for a standalone home without a matching host.
+  programs.ssh.enable = (purr.systemMeta.tier or null) == "prod";
 }
 ```
 
-```nix
-purr.meta =
-  {
-    name = "server";
-    host = "server";
-    arch = "x86_64";
-    archFormat = "x86_64-linux";
-    format = "linux";
-    isDarwin = false;
-    isLinux = true;
-    system = "x86_64-linux";
-    homes = [ { user = "alice"; host = "server"; } ];
-    images = [ "iso" "qemu" ];
-    deployable = true;
-    tier = "prod";      # custom key
-  }
-```
-
-### `purr.systemMetas`
-
-Every discovered host's merged meta is registered in `purr.systemMetas`, a pure
-metadata registry keyed by host name. The registry includes the current host and is
-available to both system and home modules. Reading another host's facts does not
-evaluate that host's config:
-
-```nix
-# systems/x86_64-linux/server/default.nix
-{ purr, ... }:
-{
-  services.bar.enable = purr.systemMetas.workstation.tier == "dev";
-}
-```
-
-Home modules also get `purr.systemMeta`, the merged meta of the system named by the
-home's host, or `null` when no matching system exists.
-
-### Custom keys
-
-Any key other than the reserved and behaviour keys is passed through and exposed as
-`purr.meta.<key>`. This is a free-form slot for labels, groups, feature flags, or
-other data that both purr and your modules need to read.
+See also [Systems & Homes](/systems-homes#standalone-and-bridged-homes).
 
 ## Validation
 
-* `images` must be a list, otherwise evaluation throws.
-* `meta.nix` must evaluate to an attrset, otherwise evaluation throws.
-* `hosts.<name>.meta` referencing a nonexistent host throws.
-* Reserved keys are dropped with a warning, not an error.
+* `meta.nix` has to evaluate to an attrset.
+* `images` has to be a list.
+* `hosts.<name>.meta` for a host that does not exist throws.
+* A role that names a missing input throws.
+* A reserved key is dropped with a warning. It is not an error.
 
-## Homes
-
-Standalone home modules receive `purr.meta` with home-specific fields (`user`,
-`host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system`). They do not
-receive the full host meta, so `images` and `deployable` are absent. Bridged homes
-receive the host's merged meta as both `purr.meta` and `purr.systemMeta`; use the
-`user` module argument for the username there. In both forms `purr.systemMetas` is the
-host registry, and `purr.systemMeta` is the linked system's merged meta (or `null` for
-an unlinked standalone home). See
-[Systems & Homes: purr metadata](/systems-homes#purr-metadata).
+<!-- Source: /hydrajobs -->
 
 # hydraJobs
 
-purr can generate a `hydraJobs` flake output for [Hydra CI](https://nixos.org/hydra/).
-Hydra evaluates `outputs.hydraJobs` (falling back to `checks`) and builds every
-derivation leaf. When enabled, purr mirrors the buildable outputs and can add custom
-jobs from a `hydraJobs/` directory.
+[Hydra](https://nixos.org/hydra/) evaluates `outputs.hydraJobs` and builds every
+derivation it finds there. purr can produce that output for you. It combines your own
+jobs from a `hydraJobs/` directory with copies of your buildable outputs,
+configurations, and images. `mkFlake` and the flake-parts module produce the same jobs.
 
 ## Enabling
 
-hydraJobs is off by default. Enable it with `hydraJobs.enable`:
+The output is off until you turn it on:
 
-```nix
-# mkFlake
+:::code-group
+```nix [mkFlake]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
   hydraJobs.enable = true;
 }
+```
 
-# flake-parts
+```nix [flake-parts]
 purr = {
   enable = true;
   src = ./.;
   hydraJobs.enable = true;
 };
 ```
+:::
+
+## How jobs are assembled
+
+```mermaid
+flowchart LR
+  dir["1. jobs from hydraJobs/"]
+  per["2. mirrored per-system outputs"]
+  cfgs["3. configurations"]
+  img["4. host images"]
+  extra["5. hydraJobs.extra"]
+  out["flake.hydraJobs"]
+
+  dir --> out
+  per --> out
+  cfgs --> out
+  img --> out
+  extra --> out
+```
+
+The sources are merged with `lib.recursiveUpdate` in this order, so a later source wins
+when two of them define the same job path:
+
+| Order | Source | Job path |
+|---|---|---|
+| 1 | `hydraJobs/<group>/<job>/default.nix` | `<group>.<system>.<job>` |
+| 2 | Mirrored per-system outputs | `<output>.<system>.<name>` |
+| 3 | Configurations | `<kind>Configurations.<system>.<name>` |
+| 4 | Host meta `images` | `images.<host>.<format>` |
+| 5 | `hydraJobs.extra` | As written |
+
+The two front-ends take per-system outputs from different places:
+
+| Front-end | Mirrored per-system outputs |
+|---|---|
+| `mkFlake` | purr's own per-system outputs, with the `outputsBuilder` result merged in |
+| flake-parts | The final `perSystem` config from `config.allSystems`, so outputs set by other flake-parts modules are included |
 
 ## Options
 
-### mkFlake
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `enable` | bool | `false` | Produce the jobs output |
+| `as` | str | `"hydraJobs"` | Name of the output |
+| `dir` | nullOr str | `null` | Jobs directory. Finds `hydraJobs/` when `null` |
+| `systems` | nullOr (listOf str) | `null` | Systems to build. `null` means all flake systems. Also filters the top-level `images` output |
+| `include` | nullOr (listOf str) | `null` | Outputs to mirror. `null` picks them automatically |
+| `extra` | attrs | `{ }` | Jobs merged last. They override everything else |
+
+With `mkFlake`, pass these as keys of the `hydraJobs` argument. With flake-parts, set
+them under `purr.hydraJobs.*`.
+
+## Mirrored outputs
+
+When `include` is `null`, purr mirrors each of the following that is not empty:
+
+| Group | Source | Job |
+|---|---|---|
+| `checks.<system>.<name>` | `checks/` | the check |
+| `packages.<system>.<name>` | `packages/` | the package |
+| `devShells.<system>.<name>` | `shells/` | the shell |
+| `legacyPackages.<system>.<name>` | `legacyPackages/` | the package |
+| `formatter.<system>` | `formatters/` | the formatter |
+| `nixosConfigurations.<system>.<host>` | `systems/` | `config.system.build.toplevel` |
+| `darwinConfigurations.<system>.<host>` | `systems/` | `system` |
+| `homeConfigurations.<system>.<user@host>` | `homes/` | `activationPackage` |
+| `images.<host>.<format>` | host meta `images` | `config.system.build.images.<format>` |
+
+* Configurations are grouped by the system purr recorded when it found them. It does not
+  evaluate nixpkgs to read `pkgs.system`.
+* Image-only hosts are missing from `nixosConfigurations`. Their images are mirrored all
+  the same.
+* `images` is added whenever it has entries, whatever `include` says.
+* `apps` are not derivations, so they are never picked automatically. Put `"apps"` in
+  `include` if you want them.
+
+### Choosing outputs
 
 ```nix
-hydraJobs = {
-  enable = true;                  # bool, default false: output hydraJobs
-  as = "builds";                  # str, default "hydraJobs": output name
-  dir = "hydraJobs";              # nullOr str, default null: auto-detects "hydraJobs"
-  systems = ["x86_64-linux"];     # nullOr [str], default null: filter CI systems
-  include = null;                 # nullOr [str], default null: auto-detect outputs
-  extra = { };                    # attrs, default {}: extra jobs, highest priority
+hydraJobs.include = [ "checks" "packages" ];                 # only these
+hydraJobs.include = [ ];                                     # no mirroring
+hydraJobs.include = [ "nixosConfigurations" "homeConfigurations" ];
+```
+
+For per-system outputs you can list `checks`, `packages`, `devShells`, `apps`,
+`legacyPackages`, and `formatter`. For configurations you can list
+`nixosConfigurations`, `darwinConfigurations`, and `homeConfigurations`. A listed name
+with no matching output is skipped.
+
+### Restricting systems
+
+```nix
+hydraJobs.systems = [ "x86_64-linux" ];
+```
+
+Directory jobs, mirrored outputs, configurations, and images for any other system are
+removed. With flake-parts, a system in this list that is not in `systems` gets
+evaluated when needed. With `mkFlake`, directory jobs and per-system outputs exist only
+for systems in `systems`.
+
+## Directory jobs
+
+Put a job at `hydraJobs/<group>/<job>/default.nix` and it becomes
+`<group>.<system>.<job>`. The file is a function of
+`{ pkgs, system, lib, inputs, namespace, ... }` and also receives the `extraArgs` keys:
+
+```
+hydraJobs/
+├── build/
+│   └── hello/default.nix      → hydraJobs.build.<system>.hello
+└── test/
+    └── unit/default.nix       → hydraJobs.test.<system>.unit
+```
+
+:::code-group
+```nix [hydraJobs/build/hello/default.nix]
+{ pkgs, ... }: pkgs.hello
+```
+
+```nix [hydraJobs/test/unit/default.nix]
+{ pkgs, system, ... }:
+if system == "x86_64-linux" then
+  pkgs.runCommand "unit-test" { } "echo pass > $out"
+else
+  null # skipped on other systems
+```
+:::
+
+If a job returns `null`, calls `throw`, or fails an `assert`, it is skipped for that
+system. Any other evaluation error still fails. A system or group with no jobs left is
+removed.
+
+## Extra jobs
+
+`extra` is merged last, so it can replace any job:
+
+```nix
+hydraJobs.extra = {
+  release.x86_64-linux.tarball = inputs.self.packages.x86_64-linux.default;
 };
 ```
 
-### flake-parts
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `purr.hydraJobs.enable` | bool | `false` | Enable the hydraJobs flake output |
-| `purr.hydraJobs.as` | str | `"hydraJobs"` | Name of the flake output carrying the jobs |
-| `purr.hydraJobs.dir` | nullOr str | `null` | Directory for custom jobs; auto-detects `hydraJobs/` |
-| `purr.hydraJobs.systems` | nullOr \[str] | `null` | Restrict CI jobs to these systems. Also filters the top-level `images` output |
-| `purr.hydraJobs.include` | nullOr \[str] | `null` | Outputs to mirror; `null` auto-detects |
-| `purr.hydraJobs.extra` | attrs | `{}` | Extra jobs merged last, can override anything |
-
 ## Renaming the output
 
-By default the jobs are exposed as `outputs.hydraJobs`, which Hydra looks for. `nix
-flake check` treats a `hydraJobs` output specially: it evaluates it with
-import-from-derivation disabled, so a host config that uses IFD can fail the check
-even when `allow-import-from-derivation` is enabled in `nix.conf`.
+`nix flake check` evaluates an output called `hydraJobs` with import-from-derivation
+turned off. A host that relies on IFD can fail the check even with
+`allow-import-from-derivation` enabled in `nix.conf`. To avoid that, give the jobs
+another name and re-export them from a small flake that Hydra evaluates:
 
-Set `hydraJobs.as = "builds"` to expose the jobs under a different output name that
-`nix flake check` does not force. A second flake can re-export them as `hydraJobs`:
-
-```nix
-# flake.nix
+:::code-group
+```nix [flake.nix]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
@@ -1624,477 +2171,764 @@ inputs.purr.lib.mkFlake {
 }
 ```
 
-```nix
-# hydra/flake.nix, the flake Hydra evaluates with ?dir=hydra
+```nix [hydra/flake.nix]
 {
   inputs.nix-config.url = "github:you/nix-config";
-  outputs = { self, nix-config }: {
+  outputs = { nix-config, ... }: {
     hydraJobs = nix-config.builds;
   };
 }
 ```
+:::
 
-The `builds` output is lazy, so `nix flake check` on the main flake never evaluates
-it. Point the Hydra jobset at `github:you/nix-config?dir=hydra`.
+Set the Hydra jobset to `github:you/nix-config?dir=hydra`. `builds` is lazy, so
+`nix flake check` on the main flake leaves it alone.
 
-## What gets mirrored
+:::danger[Reserved names in flake-parts]
+The flake-parts module rejects an `as` that matches one of these 16 existing outputs:
 
-When `hydraJobs.include = null` (the default), purr auto-detects the available
-outputs:
+| Group | Reserved names |
+|---|---|
+| Per-system | `apps` `checks` `devShells` `formatter` `legacyPackages` `packages` |
+| Modules | `nixosModules` `darwinModules` `homeModules` |
+| Configurations | `nixosConfigurations` `darwinConfigurations` `homeConfigurations` |
+| Other | `overlays` `templates` `images` `lib` |
 
-| Group | Source | Job |
-|-------|--------|-----|
-| `checks.<system>.<name>` | `checks/` | `checks.<system>.<name>` |
-| `packages.<system>.<name>` | `packages/` | `packages.<system>.<name>` |
-| `devShells.<system>.<name>` | `shells/` | `devShells.<system>.<name>` |
-| `legacyPackages.<system>.<name>` | `legacyPackages/` | `legacyPackages.<system>.<name>` |
-| `formatter.<system>` | `formatters/` | `formatter.<system>` |
-| `nixosConfigurations.<system>.<host>` | `systems/` | `config.system.build.toplevel` |
-| `darwinConfigurations.<system>.<host>` | `systems/` | `system` |
-| `homeConfigurations.<system>.<user@host>` | `homes/` | `activationPackage` |
-| `images.<host>.<format>` | host [meta](/meta) `images` | `config.system.build.images.<format>` |
+Evaluation then throws
+`purr.hydraJobs.as cannot be a reserved flake output name ('checks'); choose another name such as "hydraJobs"`.
+`mkFlake` does not check this and would overwrite the existing output. Use an unused
+name there as well.
+:::
 
-`apps` are not auto-mirrored because they are `{ type = "app"; program = ...; }`
-metadata rather than derivations.
+## Example
 
-Linux hosts with `images` and no `deployable = true` are excluded from
-`nixosConfigurations` and the hydraJobs config groups. Their images still appear under
-`images.<host>.<format>`. See
-[Image-only hosts](/systems-homes#image-only-hosts).
-
-In flake-parts mode, the per-system rows (`checks`, `packages`, `devShells`,
-`legacyPackages`, `formatter`) are not mirrored. flake-parts mode mirrors
-configuration outputs, images, directory jobs, and `extra`. Add anything else through
-`purr.hydraJobs.extra`.
-
-### Manual control
-
-Set `include` to mirror only selected outputs, or to `[]` to disable mirroring:
-
-```nix
-hydraJobs.include = [ "checks" "packages" ];          # only these two
-hydraJobs.include = [ ];                              # no mirroring
-hydraJobs.include = [ "checks" "nixosConfigurations" "homeConfigurations" ];
-```
-
-Valid per-system names are `checks`, `packages`, `devShells`, `apps`,
-`legacyPackages`, and `formatter`. Valid config names are `nixosConfigurations`,
-`darwinConfigurations`, and `homeConfigurations`.
-
-### Architecture filter
-
-Restrict CI jobs to specific systems:
-
-```nix
-hydraJobs.systems = [ "x86_64-linux" ];
-```
-
-## Directory jobs
-
-Custom jobs go under `hydraJobs/<group>/<job>/default.nix`. Each job is a function
-that receives `{ pkgs, system, lib, inputs, namespace, ... }` and returns a
-derivation, an attrset of derivations, or `null` to skip the job for that system:
-
-```
-hydraJobs/
-├── build/
-│   └── hello/default.nix      → hydraJobs.build.<system>.hello
-└── test/
-    └── unit/default.nix       → hydraJobs.test.<system>.unit
-```
-
-```nix
-# hydraJobs/build/hello/default.nix
-{ pkgs, system, ... }: pkgs.hello
-
-# hydraJobs/test/unit/default.nix
-{ pkgs, system, ... }:
-if system == "x86_64-linux" then
-  pkgs.runCommand "unit-test" { } "echo pass > $out"
-else
-  null   # skip this job on other systems
-```
-
-### Extra jobs
-
-Add jobs at the top level with `extra`. This has the highest priority and can
-override anything:
-
-```nix
-hydraJobs.extra = {
-  ci.gitStatus = {
-    "x86_64-linux".check = pkgs.runCommand "git-check" { } "true";
-  };
-};
-```
-
-## Example output
-
-With `hydraJobs.enable = true`, a mkFlake project with packages, a NixOS host, and
-home configs produces:
+Take a project with a `build/hello` job, a package, a check, a NixOS host that builds an
+image, and a linked home. Its jobs are:
 
 ```
 hydraJobs
-├── build.x86_64-linux.hello         # directory job
-├── checks.x86_64-linux.good         # mirrored from checks/
-├── packages.x86_64-linux.hello      # mirrored from packages/
-├── homeConfigurations.x86_64-linux."alice@server"   # activationPackage
-├── images.server.iso                # meta images
-├── nixosConfigurations.x86_64-linux.server # toplevel
-└── test.x86_64-linux.unit           # directory job
+├── build.x86_64-linux.hello                          # hydraJobs/ directory
+├── checks.x86_64-linux.lint                          # mirrored
+├── packages.x86_64-linux.known-hosts                 # mirrored
+├── nixosConfigurations.x86_64-linux.server           # toplevel
+├── homeConfigurations.x86_64-linux."alice@server"    # activationPackage
+└── images.server.iso                                 # host meta images
 ```
 
-## The `images` output
-
-`images` is a host meta key for Linux hosts. Declare the formats in
-[host meta](/meta) and purr exposes them as `images.<host>.<format>`, whether or not
-hydraJobs is enabled:
-
-```nix
-# systems/x86_64-linux/server/meta.nix
-{
-  images = [ "iso" "qemu" ];
-}
-```
-
-```bash
-nix build .#images.server.iso
-```
-
-A Linux host with `images` is image-only by default and is excluded from
-`nixosConfigurations` and the hydraJobs config groups. Set `deployable = true` to
-expose it as a configuration as well. See
-[Image-only hosts](/systems-homes#image-only-hosts).
-
-The same declarations feed `hydraJobs.images.<host>.<format>` when hydraJobs is
-enabled. See [Systems & Homes](/systems-homes) for the available formats.
+<!-- Source: /api -->
 
 # API Reference
 
-The library exports 43 functions from a single `rec` attrset under
-`inputs.purr.lib`.
+`inputs.purr.lib` is one flat attrset. `lib.nix` imports each file in `lib/`, passes its
+dependencies in explicitly, and re-exports what they return. The files in `lib/` are
+internal. Always go through `inputs.purr.lib`.
 
-## Flake builder
+| Source | Exports |
+|---|---|
+| `lib/mkFlake.nix`, `lib/evalProject.nix` | `mkFlake` `evalProject` |
+| `lib/args.nix`, `lib/systems.nix`, nixpkgs `lib` | `purrArgs` `defaultSystems` `eachSystem` `eachDefaultSystem` `optionalAttrs` |
+| `lib/fs.nix` | `getDefaultNixFiles` `listSubdirs` |
+| `lib/modules.nix` | `findModules` `discoverModules` `findModulesFlat` `findModulesLib` `findModulesByName` `validateByName` `loadModules` `collectModules` `discoverScopedDirs` `discoverSystems` `discoverHomes` |
+| `lib/namespacedModules.nix` | `mkModuleKey` `dedupeByKey` `moduleKeys` `wrapModule` `wrapModuleSet` `deepMapAttrs` `buildModuleExports` |
+| `lib/meta.nix` | `buildHostMeta` `buildMeta` `reservedMetaKeys` `buildSystemRegistry` `findMatchingHomes` `formatOutputKey` `parseArchFormat` `parseUserHost` `imagesFromConfigs` |
+| `lib/resolveInput.nix` | `resolveRole` `defaultHomeManager` `defaultNixDarwin` |
+| `lib/configs.nix` | `buildSystemConfigs` `buildHomeConfigs` `mkSpecialArgs` `perHostLib` `homeLibFor` `mkHomeManagerBridge` `purrUsersOptionModule` |
+| `lib/resolveDir.nix` | `resolveDir` `resolveDirs` |
+| `lib/purrLib.nix` | `buildImportedPurrLib` `mergePurrLib` `buildMergedLib` |
+| `lib/autoModules.nix` | `autoModules` `autoPackages` `autoFormatter` `overlayModules` `templateModules` |
+| `lib/hydraJobs.nix` | `buildHydraJobs` `configOutputs` `filterSystems` `hydraJobsFromDir` `mirrorOutputs` |
+
+In the signatures, `name ? default` marks an optional argument.
+
+## Flake builders
 
 ### `mkFlake`
 
-Build a flake from a project directory. See the [mkFlake Usage](/mkflake) page for the
-parameter table.
+```
+mkFlake :: { inputs, src, ... } -> AttrSet
+```
 
-**Signature:** `mkFlake :: { inputs, src, ... } -> attrs`
+Returns a flake's full `outputs` attrset. Arguments it does not recognize are ignored.
+Every parameter is listed in [mkFlake Usage](/mkflake).
 
-## Attribute utilities
+### `evalProject`
+
+```
+evalProject :: {
+  src, inputs,
+  inputsFor ? null, namespace ? null, systems ? defaultSystems,
+  nixpkgsConfig ? { }, extraArgs ? { }, outputsBuilder ? (_: { }),
+  extraModules ? { }, extraOverlays ? [ ], packagesToPkgs ? true,
+  bundleModules ? false, bundleExtraModules ? true, autoInject ? true,
+  flattenLib ? false, hostsMeta ? { }, moduleTypes ? <default>,
+  dirs ? { }, byName ? { }, templatesRecursive ? false, hydraJobs ? { },
+} -> Project
+```
+
+The lazy evaluation that both `mkFlake` and `flakeModules.default` call. `dirs` holds
+the `<output>Dir` overrides and `modulesDir`. If `dirs` has no `hydraJobsDir`,
+`hydraJobs.dir` is used. `byName` takes flags for `packages`, `legacyPackages`,
+`shells`, `checks`, and `apps`. Each attribute of the result is computed only when read.
+
+| Attribute | Content |
+|---|---|
+| `effectiveInputs` | What `inputsFor` returned |
+| `dirs` | The resolved `<output>Dir` names (`null` if missing) and `modulesDir` |
+| `importedPurrLib`, `mergedLib` | The project lib (or `null`), and nixpkgs lib with the project lib merged in |
+| `moduleArgs` | `purrArgs` with purr's keys filled in |
+| `exportedModules`, `extraModulesWithLocal` | The `{ nixos, darwin, home }` exports, and the module lists hosts and homes import |
+| `overlays`, `sharedOverlays`, `packagesOverlay` | Discovered overlays, the full list applied to every `pkgs`, and the packages overlay |
+| `mkPkgs` | `system -> pkgs`, built from the effective `nixpkgs` |
+| `templates` | Discovered templates |
+| `discoveredSystems`, `discoveredHomes`, `systemConfigs`, `homeConfigs`, `homeSystems` | What discovery found, and the configurations built from it |
+| `images` | `{ <host>.<format> = drv; }` |
+| `flakeOutputs` | Outputs that do not depend on the system, with empty ones left out |
+| `evalPerSystem`, `evalPerSystemOutputs` | `{ system, pkgs ? mkPkgs system } -> AttrSet`. The first is raw, the second is shaped for flake outputs |
+| `evalHydraJobs` | `{ hydraSystems ?, perSystemOutputs ?, systemPkgs ? } -> AttrSet` |
+| `hydraJobsConfig`, `inputs`, `namespace`, `src`, `systems` | The settings that were passed in |
+
+## Arguments and systems
+
+### `purrArgs`
+
+```
+purrArgs :: { extraArgs, inputs, namespace, lib } -> AttrSet
+```
+
+Computes `extraArgs // { inherit inputs namespace lib; }`, so purr's keys replace any
+`extraArgs` key of the same name. Callers add `pkgs` and `system` themselves.
 
 ### `optionalAttrs`
 
-`optionalAttrs :: cond: attrs: if cond then attrs else {}`
-
-```nix
-optionalAttrs true { foo = "bar"; }  # => { foo = "bar"; }
-optionalAttrs false { foo = "bar"; } # => { }
+```
+optionalAttrs :: Bool -> AttrSet -> AttrSet
 ```
 
-## System utilities
+The function from nixpkgs `lib`, re-exported.
 
 ### `defaultSystems`
 
-`defaultSystems :: [string]`
+value
 
 ```nix
-defaultSystems  # => ["x86_64-linux" "aarch64-linux" "aarch64-darwin"]
+defaultSystems # => [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ]
 ```
 
 ### `eachSystem`
 
-`eachSystem :: [string] -> (string -> attrs) -> attrs`
-
-Apply a function to each system and return a system-keyed attrset.
+```
+eachSystem :: [String] -> (String -> a) -> AttrSet a
+```
 
 ### `eachDefaultSystem`
 
-`eachDefaultSystem :: (string -> attrs) -> attrs`
+```
+eachDefaultSystem :: (String -> a) -> AttrSet a
+```
 
 Same as `eachSystem defaultSystems`.
 
 ## Filesystem
 
+These use builtins only and return sorted results. A missing directory is not an error.
+
 ### `getDefaultNixFiles`
 
-Recursively find directories containing a `default.nix`. Returns a list of
-`{ path, relPath }` records, where `path` is the file and `relPath` is its directory.
+```
+getDefaultNixFiles :: Path -> [{ path :: Path; relPath :: Path; }]
+```
 
-## Module discovery
+Lists every `default.nix` in a directory and its subdirectories, in pre-order. `relPath`
+is the directory that contains the file. Other `.nix` files are skipped. A directory
+that does not exist gives `[ ]`.
+
+### `listSubdirs`
+
+```
+listSubdirs :: Path -> [String]
+```
+
+Sorted names of the immediate subdirectories. A directory that does not exist gives
+`[ ]`.
+
+## Discovery
+
+These functions only look at paths. They never import the files they find.
 
 ### `findModules`
 
-Build a nested module tree from the `default.nix` files under
-`<parentDir>/<type>`. Each directory with a `default.nix` gets a `_module` entry.
-
-**Signature:** `findModules :: parentDir -> type -> attrs`
-
-### `findModulesFlat`
-
-Discover only the immediate subdirectories of `<parentDir>/<type>` that contain a
-`default.nix`.
-
-**Signature:** `findModulesFlat :: parentDir -> type -> attrs`
-
-### `findModulesLib`
-
-Discover lib-like modules: every `default.nix` under `<parentDir>/<type>` becomes a
-nested attrset entry. The root `default.nix` is handled by
-`buildImportedPurrLib`, not by this function.
-
-**Signature:** `findModulesLib :: parentDir -> type -> attrs`
-
-### `findModulesByName`
-
-Discover packages using the `by-name/` layout
-(`<dir>/by-name/<shard>/<name>/package.nix`). Returns a flat attrset of
-`{ name = path; }`.
-
-### `validateByName`
-
-Validate a by-name packages directory. Returns a list of errors; an empty list means
-all entries are valid. Each package's shard prefix must match its name, and each
-package must have a `package.nix`.
-
-```nix
-validateByName src "packages"
-# => [ ]
-# or errors such as:
-# => [ { name = "badshard"; shard = "xx"; error = "shard mismatch: ..."; } ]
+```
+findModules :: Path -> String -> AttrSet [Path]
 ```
 
-### `loadModules`
+`findModules parentDir type` takes each immediate subdirectory of `<parentDir>/<type>`
+and lists every `default.nix` inside it, at any depth. A subdirectory with no
+`default.nix` is left out.
 
-Recursively load all `.nix` files from a directory.
-
-### `readDirModules`
-
-Read a directory into a module tree, using `_module` for a `default.nix` and
-recursing into subdirectories.
-
-### `mergeModuleTree`
-
-Merge two module trees. When both sides define `_module`, their imports are combined.
+```nix
+findModules ./modules "nixos"
+# => { net = [ .../net/default.nix .../net/vpn/default.nix ]; common = [ ... ]; }
+```
 
 ### `discoverModules`
 
-Multi-type module discovery. Takes a modules directory and the `moduleTypes` mapping
-and returns `{ nixos, darwin, home }`.
+```
+discoverModules :: Path -> AttrSet [String] -> AttrSet (AttrSet [Path])
+```
 
-**Signature:** `discoverModules :: modulesPath -> moduleTypes -> attrs`
+For each kind in `moduleTypes`, runs `findModules` on every listed directory and joins
+the lists for each name, in order and without repeats.
+
+```nix
+discoverModules ./modules { nixos = [ "nixos" "shared" ]; }
+# => {
+#   nixos = {
+#     common = [ .../nixos/common/default.nix .../shared/common/default.nix ];
+#   };
+# }
+```
+
+### `findModulesFlat`
+
+```
+findModulesFlat :: Path -> String -> AttrSet Path
+```
+
+Returns `{ <name> = <parentDir>/<type>/<name>/default.nix; }`, one level deep only.
+
+### `findModulesLib`
+
+```
+findModulesLib :: Path -> String -> AttrSet Path
+```
+
+Returns a nested attrset that follows the directory tree, with a `default.nix` path at
+each leaf. The root `default.nix` is not included.
+
+### `findModulesByName`
+
+```
+findModulesByName :: Path -> String -> AttrSet Path
+```
+
+Collects `<parentDir>/<type>/by-name/<shard>/<name>/package.nix` from every shard into
+`{ <name> = path; }`.
+
+### `validateByName`
+
+```
+validateByName :: Path -> String -> [{ name; shard; error; }]
+```
+
+Lists by-name packages that sit in the wrong shard or have no `package.nix`. The shard
+has to be the first two characters of the name. An empty list means the tree is valid.
+
+### `loadModules`
+
+```
+loadModules :: Path -> [Path]
+```
+
+Lists every `.nix` file in a directory and its subdirectories. Files come before
+subdirectories. The directory has to exist.
 
 ### `collectModules`
 
-Flatten a nested module attrset into a flat list for `imports`.
+```
+collectModules :: AttrSet -> [Module]
+```
+
+Turns a nested attrset of modules into a flat list. Paths and functions count as
+leaves. So does an attrset with any module attribute (`_class`, `_file`, `config`,
+`disabledModules`, `imports`, `key`, `options`).
+
+### `discoverScopedDirs`
+
+```
+discoverScopedDirs :: Path -> String -> AttrSet (AttrSet Path)
+```
+
+Maps `<parentDir>/<type>/<scope>/<name>/default.nix` to `{ <scope>.<name> = path; }`.
 
 ### `discoverSystems`
 
-Discover system configs using the `<arch>-<format>/<name>/default.nix` layout.
+```
+discoverSystems :: Path -> String -> AttrSet (AttrSet Path)
+```
+
+`discoverScopedDirs` applied to hosts. Returns `{ <arch>-<format>.<host> = path; }`.
 
 ### `discoverHomes`
 
-Discover home configs using the `<arch>-<format>/<user>@<host>/default.nix` layout.
+```
+discoverHomes :: Path -> String -> AttrSet (AttrSet Path)
+```
 
-## Namespace wrapping
+`discoverScopedDirs` applied to homes. Returns
+`{ <arch>-<format>."<user>@<host>" = path; }`.
 
-### `deepMapAttrs`
+## Module wrapping and keys
 
-Map over nested attrsets, treating modules as leaves instead of recursing into them.
+### `mkModuleKey`
+
+```
+mkModuleKey :: { namespace ? null, id } -> String
+```
+
+```nix
+mkModuleKey { namespace = "cattery"; id = "group:nixos:net"; }
+# => "purr:cattery:group:nixos:net"
+
+mkModuleKey { id = "bundle:home:default"; }
+# => "purr::bundle:home:default"
+```
+
+### `dedupeByKey`
+
+```
+dedupeByKey :: [Module] -> [Module]
+```
+
+For each key that can be read without evaluation (an attrset `key` or a path), keeps
+the first module and drops later ones. Modules without such a key are all kept, in
+their original order.
+
+### `moduleKeys`
+
+```
+moduleKeys :: Module -> [({ key :: String; } | Path)]
+```
+
+Returns what `disabledModules` needs to remove a module. It steps through wrappers that
+hold only `_class`, `_file`, and a non-empty `imports`, which is the shape of
+flake-parts' `deferredModule` values. Throws if it reaches a leaf with no key and no
+path.
+
+```nix
+disabledModules = inputs.purr.lib.moduleKeys inputs.self.nixosModules.net;
+```
 
 ### `wrapModule`
 
-Wrap one module with namespace and lib injection.
+```
+wrapModule :: {
+  namespace ? null, importedPurrLib ? null, inputs ? { }, key ? null,
+} -> Module -> Module
+```
+
+| Input | Result |
+|---|---|
+| Path | `{ _file; key; imports = [ <wrapped function> ]; }`. The key comes from `mkModuleKey` unless you pass one |
+| Function | The wrapped function. With an explicit `key`, `{ key; imports = [ ... ]; }` |
+| Attrset | The same attrset with its `imports` wrapped and deduplicated. Gets a `key` if it has none |
+
+The wrapped function passes through each argument the module declares, reading
+`config._module.args` when the module system lacks one. It always sets `inputs`,
+`namespace`, and `lib`, where `lib` has the project lib added through `lib.extend`. The
+key is set on the outer wrapper and nowhere else.
 
 ### `wrapModuleSet`
 
-Wrap a module tree (a nested attrset of modules) with namespace and lib injection.
+```
+wrapModuleSet :: {
+  namespace ? null, importedPurrLib ? null, inputs ? { },
+} -> AttrSet Module -> AttrSet Module
+```
 
-## Configuration builders
+Applies `wrapModule` to each module in a flat set. If `namespace` and `importedPurrLib`
+are both `null`, the set is returned as is.
 
-### `buildHomeConfigs`
+### `deepMapAttrs`
 
-Build home-manager configurations from discovered homes.
+```
+deepMapAttrs :: (a -> b) -> AttrSet -> AttrSet
+```
 
-**Signature:** `buildHomeConfigs :: { discoveredHomes, discoveredSystems, inputs, ... } -> attrs`
+Applies a function to every leaf of a nested attrset. Functions, functors, and attrsets
+with `imports`, `options`, or `config` are treated as leaves.
 
-### `buildSystemConfigs`
+### `buildModuleExports`
 
-Build NixOS and darwin configurations from discovered systems. Linux hosts whose
-[meta](/meta) declares `images` are image-only by default and are excluded from the
-returned `nixosConfigurations` and `darwinConfigurations`. Set `deployable = true` in
-the host meta to keep them deployable.
+```
+buildModuleExports :: {
+  discovered, extraModules ? { }, namespace ? null, importedPurrLib ? null,
+  inputs ? { }, bundleModules ? false, bundleExtraModules ? true,
+} -> { modules; extraModulesWithLocal; }
+```
 
-The result also contains:
+Builds `modules.<type>.<name>` from a `discoverModules` result. Each name is either the
+wrapped module or a group with the key `group:<type>:<name>`. A `default` bundle with
+the key `bundle:<type>:default` is added unless the project has its own `default`.
+`extraModulesWithLocal.<type>` is the list that hosts and homes import. See
+[Module System](/modules#export-shapes-and-keys).
 
-* `configSystems`: host to system-string mapping, used by hydraJobs grouping
-* `imageRecipes`: `{ host = { system; images; cfg; }; }`, consumed by
-  `imagesFromConfigs`
+## Host meta
 
-Accepts `hostsMeta` (`{ <name> = metaAttrs; }`) merged over each host's `meta.nix`.
+### `buildHostMeta`
+
+```
+buildHostMeta :: {
+  name, sysModule, autoMeta, inputs,
+  lib ? <nixpkgs lib>, namespace ? null, extraArgs ? { }, hostsMeta ? { },
+  warnReserved ? true,
+} -> { meta; deployable; images; }
+```
+
+Merges `autoMeta`, the `meta.nix` beside `sysModule`, and `hostsMeta.<name>`. Reserved
+keys are dropped, with a warning unless `warnReserved = false`. Also checks `images` and
+computes `deployable`.
+
+### `buildMeta`
+
+Another name for `buildHostMeta`.
+
+### `reservedMetaKeys`
+
+value
+
+```nix
+reservedMetaKeys
+# => [
+#   "name" "host" "arch" "archFormat" "format"
+#   "isDarwin" "isLinux" "system" "homes"
+# ]
+```
 
 ### `buildSystemRegistry`
 
-Build the host metadata registry. Returns `{ hostMeta, registry }`, where `registry`
-is a `name -> merged meta` map for every discovered host. The registry never touches
-config values and is exposed to modules as `purr.systemMetas`. It is used by both
-`buildSystemConfigs` and `buildHomeConfigs`.
+```
+buildSystemRegistry :: {
+  discoveredSystems, discoveredHomes, inputs,
+  effectiveInputs ? null, namespace ? null, extraArgs ? { }, hostsMeta ? { },
+  lib ? <nixpkgs lib>,
+} -> { hostMeta :: [HostRecord]; registry :: AttrSet; }
+```
 
-### `formatOutputKey`
-
-Map a format string to its flake output key:
-`"linux" -> "nixosConfigurations"`, `"darwin" -> "darwinConfigurations"`. Throws for
-other formats.
-
-### `parseArchFormat`
-
-`parseArchFormat :: "x86_64-linux" -> { arch = "x86_64"; format = "linux"; }`
-
-Returns `{ arch = null; format = null; }` when the string does not match.
-
-### `parseUserHost`
-
-`parseUserHost :: "alice@server" -> { user = "alice"; host = "server"; }`
-
-Returns `{ user = null; host = null; }` when the string does not match.
+Computes the meta of every host without evaluating any configuration. Modules see
+`registry` as `purr.systemMetas`. Each record has the system, the output key,
+`deployable`, `images`, `matchingHomes` (present only if a Home Manager role resolves),
+and `meta`. Throws if `hostsMeta` names a host that does not exist.
 
 ### `findMatchingHomes`
 
-Find homes matching a host across all architectures. Returns a list of
-`{ user, path }`.
+```
+findMatchingHomes :: AttrSet -> String -> [{ user; path; }]
+```
+
+Finds the `<user>@<host>` homes for one host, looking in every `<arch>-<format>`
+directory.
+
+### `formatOutputKey`
+
+```
+formatOutputKey :: String -> String
+```
+
+Maps `"linux"` to `"nixosConfigurations"` and `"darwin"` to `"darwinConfigurations"`.
+Any other format throws.
+
+### `parseArchFormat`
+
+```nix
+parseArchFormat "x86_64-linux" # => { arch = "x86_64"; format = "linux"; }
+```
+
+Returns `{ arch = null; format = null; }` if the input does not parse.
+
+### `parseUserHost`
+
+```nix
+parseUserHost "alice@server" # => { user = "alice"; host = "server"; }
+```
+
+Returns `{ user = null; host = null; }` if the input does not parse.
 
 ### `imagesFromConfigs`
 
-`imagesFromConfigs :: imageRecipes -> systemsOrNull -> { host = { format = derivation; }; }`
+```
+imagesFromConfigs :: AttrSet -> [String] | null -> AttrSet
+```
 
-Extract image derivations from image recipes. For each recipe, it resolves
-`cfg.config.system.build.images.<format>` lazily for the formats listed in
-`recipe.images`. When `systems` is non-null, recipes are filtered by system. Used by
-both the top-level `images` output and `hydraJobs.images`.
+Takes `imageRecipes` (`{ <host> = { system; images; cfg; }; }`) and returns
+`{ <host>.<format> = cfg.config.system.build.images.<format>; }`, filtered by system.
+The attribute names come from the declared formats, so listing the images does not
+force any configuration.
+
+## Input roles
+
+### `resolveRole`
+
+```
+resolveRole :: { effectiveInputs, key, context } -> Input
+```
+
+Returns `effectiveInputs.<key>`. Throws if `key` is not a string or is not in
+`effectiveInputs`. The error message includes `context`, for example
+`"host 'server'"`.
+
+### `defaultHomeManager`
+
+```
+defaultHomeManager :: AttrSet -> String | null
+```
+
+Returns `"home-manager"` if present, else `"homeManager"` if present, else `null`.
+
+### `defaultNixDarwin`
+
+```
+defaultNixDarwin :: AttrSet -> String | null
+```
+
+Returns `"nix-darwin"` if present, else `"darwin"` if present, else `null`.
+
+## Configurations
+
+### `buildSystemConfigs`
+
+```
+buildSystemConfigs :: {
+  discoveredSystems, discoveredHomes, inputs,
+  effectiveInputs ? null, namespace ? null, nixpkgsConfig ? { }, extraModules ? { },
+  extraArgs ? { }, hostsMeta ? { }, autoInject ? true, lib ? <nixpkgs lib>,
+  importedPurrLib ? null, sharedOverlays ? [ ], systemRegistry ? null,
+} -> { nixosConfigurations ?; darwinConfigurations ?; configSystems; imageRecipes; }
+```
+
+Builds each deployable host using its roles, the `purr` specialArgs, and the Home
+Manager bridge. hydraJobs uses `configSystems` to map hosts to systems.
+`imageRecipes` is the input for `imagesFromConfigs`. Pass a `systemRegistry` you
+already built and host meta is not computed a second time.
+
+### `buildHomeConfigs`
+
+```
+buildHomeConfigs :: {
+  discoveredHomes, inputs,
+  discoveredSystems ? { }, effectiveInputs ? null, namespace ? null,
+  nixpkgsConfig ? { }, extraModules ? { }, extraArgs ? { }, hostsMeta ? { },
+  autoInject ? true, lib ? <nixpkgs lib>, importedPurrLib ? null,
+  sharedOverlays ? [ ], systemRegistry ? null,
+} -> AttrSet
+```
+
+Builds standalone `homeManagerConfiguration`s, keyed `"<user>@<host>"`. Each home uses
+the `nixpkgs` and `home-manager` roles of its host. A home with no Home Manager input
+that resolves is skipped.
+
+### `mkSpecialArgs`
+
+```
+mkSpecialArgs :: { extraArgs, inputs, namespace, lib, purr, system, host } -> AttrSet
+```
+
+`purrArgs` with `host`, `purr`, and `system` added. Systems use it as `specialArgs`.
+Standalone homes start their `extraSpecialArgs` from it.
+
+### `perHostLib`
+
+```
+perHostLib :: { effectiveInputs, meta, importedPurrLib, namespace, lib } -> AttrSet
+```
+
+Merges the lib of the host's `nixpkgs` role with the project lib again. If that input is
+missing, or its lib is not a real nixpkgs lib, returns `lib`.
+
+### `homeLibFor`
+
+```
+homeLibFor :: HomeManagerInput -> Lib -> Lib
+```
+
+Adds `hm` from the Home Manager input with `lib.extend`, or `//` if `extend` is missing.
+The namespace and `lib.hm` are still there after Home Manager calls `extend` itself.
+
+### `mkHomeManagerBridge`
+
+```
+mkHomeManagerBridge :: {
+  format, isDarwin, matchingHomes, hmInput, homeLib, extraArgs,
+  extraHomeModules, inputs, namespace, system, systemName, purr,
+} -> [Module]
+```
+
+Returns `[ ]` when there are no matching homes. Otherwise returns
+`purrUsersOptionModule`, Home Manager's NixOS or Darwin module, and the bridge config.
+On Linux it also sets `users.users.<user>.isNormalUser`. See
+[Systems & Homes](/systems-homes#what-the-bridge-adds).
+
+### `purrUsersOptionModule`
+
+module
+
+Declares `options.purr.users.<user>.homeConfig` (`types.deferredModule`, default `{ }`).
+Its key is `"purr::purr-users-option"`. Every NixOS and nix-darwin host imports it.
 
 ## Directory resolution
 
 ### `resolveDir`
 
-`resolveDir :: src -> dirOption -> [candidates] -> pathOrNull`
+```
+resolveDir :: Path -> String | null -> [String] -> String | null
+```
 
-Use the explicit option value when it is not `null`; otherwise return the first
-candidate that exists under `src`.
+Returns the explicit name if one is set. Otherwise returns the first candidate that
+exists under `src`, or `null` if none does.
 
 ### `resolveDirs`
 
-`resolveDirs :: src -> dirOptions -> resolvedDirs`
+```
+resolveDirs :: Path -> AttrSet -> AttrSet
+```
 
-Resolve every standard purr directory at once. Used by both `mkFlake` and the
-flake-parts module. The result includes `hydraJobsDir`.
+Resolves `appsDir`, `checksDir`, `formatterDir`, `homesDir`, `hydraJobsDir`,
+`legacyPackagesDir`, `libDir`, `overlaysDir`, `packagesDir`, `shellsDir`, `systemsDir`,
+and `templatesDir`. A setting that is not given is treated as `null`.
 
-## Library construction
+## Project lib
 
 ### `buildImportedPurrLib`
 
-Build the project's custom lib. Imports the `lib/` directory and provides `inputs`,
-`lib`, and `namespace` to each function module.
+```
+buildImportedPurrLib :: { src, libDir, namespace, inputs, flattenLib } -> AttrSet | null
+```
+
+Imports `<src>/<libDir>` as a fixpoint. Files that are functions get
+`{ inputs, namespace, lib }`, and that `lib` already contains the lib being built.
+Returns `null` if `libDir` is `null`.
 
 ### `mergePurrLib`
 
-`mergePurrLib :: nixpkgsLib -> importedLib -> namespace -> mergedLib`
-
-Merge the project lib into nixpkgs lib under the namespace:
-
-```nix
-mergedLib = lib                    # base: nixpkgs lib
-  // { ${namespace} = ownLib }     # project namespace lib
+```
+mergePurrLib :: AttrSet -> AttrSet | null -> String | null -> AttrSet
 ```
 
-When `namespace` is `null`, the project lib is merged at the top level.
+Merges the project lib into a base lib, under `namespace` if one is set. Uses `extend`
+if the base has it, and `//` if not. With a `null` project lib, returns the base as is.
 
 ### `buildMergedLib`
 
-`buildMergedLib :: { effectiveInputs, lib, importedPurrLib, namespace } -> mergedLib`
+```
+buildMergedLib :: { effectiveInputs, lib, importedPurrLib, namespace } -> AttrSet
+```
 
-Resolve the merged lib handed to modules. The base is
-`effectiveInputs.nixpkgs.lib` when available, otherwise the caller-provided `lib`.
-The namespace lib is merged on top. Home configurations re-add home-manager's
-`lib.hm` extension so home-manager internals keep working.
+Runs `mergePurrLib` on `effectiveInputs.nixpkgs.lib` if it exists, and on `lib` if not.
 
 ## Auto-discovery
 
+The per-system helpers share one context argument:
+`{ src, dir, pkgs, system ? null, purrLib, namespace, inputs, extraArgs ? { }, byName ? false }`.
+`dir` is relative to `src`. Setting it to `null` turns discovery off. `system` is passed
+to the discovered files as is. When it is `null`, purr reads
+`pkgs.stdenv.hostPlatform.system` instead of the deprecated `pkgs.system`.
+
 ### `autoModules`
 
-Per-system auto-discovery for directories such as checks, shells, packages, legacy
-packages, and apps. Each module is imported with the whole `pkgs` attrset spread into
-its arguments, like `callPackage`, so destructuring works directly:
-`{ stdenv, fetchurl, pkgs, lib, ... }`.
+```
+autoModules :: Context -> AttrSet
+```
+
+Imports each `<dir>/<name>/default.nix`, plus `by-name` entries when `byName` is set.
+Files that are functions get every attribute of `pkgs`, the `extraArgs` keys, and
+`{ pkgs, system, lib, inputs, namespace }`.
 
 ### `autoPackages`
 
-Per-system package discovery for `packages/`. It works like `autoModules`, but each
-discovered package is wrapped with `purrLib.makeOverridable`, so `.override` and
-`.overrideAttrs` work like a `callPackage` package. Used for the
-`packages.<system>.*` output and for the overlay that registers packages in `pkgs`
-(`packagesToPkgs`).
+```
+autoPackages :: Context -> AttrSet
+```
+
+`autoModules`, with each function wrapped in `lib.makeOverridable` so that `.override`
+and `.overrideAttrs` work.
 
 ### `autoFormatter`
 
-Per-system formatter discovery. Imports `<dir>/default.nix` with the same
-`pkgs`-spread arguments as `autoModules` and returns a single derivation, or `null`
-when the directory is absent. Used to produce `formatter.<system>`:
-
-```nix
-# formatters/default.nix
-{ pkgs, ... }: pkgs.nixfmt-rfc-style
 ```
+autoFormatter :: Context -> Derivation | null
+```
+
+Imports `<dir>/default.nix` with the per-system arguments. Returns `null` if the file
+is missing.
 
 ### `overlayModules`
 
-Discover and normalize overlays from a directory. Plain `final: prev: attrs` overlays
-are passed through; overlays that return another overlay are normalized.
+```
+overlayModules :: { src, dir } -> AttrSet Overlay
+```
+
+A plain `final: prev:` overlay is returned as is. An overlay that returns yet another
+function is normalized.
 
 ### `templateModules`
 
-Discover flake templates from a directory.
+```
+templateModules :: {
+  src, dir, purrLib, namespace, inputs,
+  recursive ? false, extraArgs ? { },
+} -> AttrSet
+```
+
+Reads the immediate subdirectories, or the whole nested tree if `recursive = true`.
+Templates that are functions get `purrArgs`, without `pkgs`.
 
 ## Hydra CI
 
 ### `filterSystems`
 
-`filterSystems :: attrs -> systemsOrNull -> attrs`
+```
+filterSystems :: AttrSet -> [String] | null -> AttrSet
+```
 
-Filter an attrset keyed by system to the given systems. Returns the attrset unchanged
-when `systems` is `null`.
+Keeps only the listed systems in an attrset keyed by system. With `null`, keeps them
+all.
 
 ### `mirrorOutputs`
 
-`mirrorOutputs :: perSystemOutputs -> names -> systemsOrNull -> attrs`
+```
+mirrorOutputs :: AttrSet -> [String] -> [String] | null -> AttrSet
+```
 
-Mirror named per-system outputs into `hydraJobs.<name>.<system>.<key>` form,
-optionally filtered by system.
-
-### `hydraJobsFromDir`
-
-`hydraJobsFromDir :: src -> dir -> systems -> systemPkgs -> lib -> namespace -> inputs -> extraArgs -> attrs`
-
-Scan `src/<dir>/<group>/<job>/default.nix` and produce
-`hydraJobs.<group>.<system>.<job>`. Each job is a function
-`{ pkgs, system, lib, inputs, namespace, ... }` that returns a derivation, a
-derivation attrset, or `null` to skip the job.
+`mirrorOutputs outputs names systems` copies `outputs.<name>.<system>` for each name.
+Systems and names that end up empty are removed.
 
 ### `configOutputs`
 
-Internal: exported from `lib/hydraJobs.nix` but not re-exported from
-`inputs.purr.lib`.
+```
+configOutputs :: {
+  systemConfigs, names,
+  homeConfigs ? { }, systems ? null, homeSystems ? { },
+} -> AttrSet
+```
 
-`configOutputs :: systemConfigs -> homeConfigs -> names -> systemsOrNull -> homeSystems -> attrs`
+Builds `<kind>.<system>.<name>` jobs. NixOS hosts give `config.system.build.toplevel`,
+darwin hosts give `system`, and homes give `activationPackage`. Grouping uses
+`configSystems` and `homeSystems`, so no configuration is evaluated to find its system.
 
-Mirror system and home configurations into hydraJobs:
-`nixosConfigurations` (toplevel), `darwinConfigurations` (system), and
-`homeConfigurations` (activationPackage), grouped by system.
+### `hydraJobsFromDir`
+
+```
+hydraJobsFromDir :: {
+  src, dir, systemPkgs, purrLib, namespace, inputs,
+  systems ? null, extraArgs ? { },
+} -> AttrSet
+```
+
+Maps `<src>/<dir>/<group>/<job>/default.nix` to `<group>.<system>.<job>`. A job that
+returns `null` or throws is skipped. With `systems = null`, every system in
+`systemPkgs` is used.
 
 ### `buildHydraJobs`
 
-`buildHydraJobs :: { src, hydraJobsDir, hydraSystems, hydraJobsInclude, hydraJobsExtra, systemPkgs, perSystemOutputs, systemConfigs, homeConfigs, homeSystems, lib, namespace, inputs, extraArgs } -> attrs`
+```
+buildHydraJobs :: {
+  src, systemPkgs, perSystemOutputs, systemConfigs, purrLib, namespace, inputs,
+  hydraJobsDir ? null, hydraSystems ? null, hydraJobsInclude ? null,
+  hydraJobsExtra ? { },
+  homeConfigs ? { }, homeSystems ? { }, extraArgs ? { },
+} -> AttrSet
+```
 
-Combine the hydraJobs sources: directory jobs, mirrored per-system outputs, config
-outputs, images, and `hydraJobsExtra` (highest priority).
+Merges, in order, directory jobs, mirrored per-system outputs, configurations,
+`images`, and `hydraJobsExtra` with `recursiveUpdate`. A later layer overrides an
+earlier one. With `hydraJobsInclude = null`, the outputs to mirror are chosen
+automatically. See [hydraJobs](/hydrajobs).

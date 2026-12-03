@@ -1,128 +1,173 @@
 # Directory Structure
 
-purr resolves each directory under the project `src` path. Most directories are
-optional; a directory is used when it exists.
+purr looks up each output directory under the project `src`. A missing directory means
+that output is not produced. Discovery works on paths alone. A file is imported only
+when an output that depends on it is read.
 
-```
-src/
-├── lib/                              # Project library (auto-detect: "lib")
-│   ├── default.nix                   #   { lib, inputs, namespace }: returns an attrset
-│   ├── keys/
-│   │   └── default.nix               #   nested → lib.<namespace>.keys
-│   └── utils/
-│       └── default.nix               #   nested → lib.<namespace>.utils
-│                                     #   flattenLib = true → lib.<namespace>
-│
-├── modules/                          # NixOS/darwin/home modules
-│   ├── nixos/                        #   → nixosModules
-│   ├── darwin/                       #   → darwinModules
-│   ├── home/                         #   → homeModules
-│   └── shared/                       #   → merged into nixos + darwin
-│
-├── packages/                         # Per-system packages (auto-detect: "packages")
-│   │                                 #   also registered into pkgs.<name> (packagesToPkgs)
-│   ├── known-hosts/
-│   │   └── default.nix               #   → packages.<system>.known-hosts, pkgs.known-hosts
-│   ├── match-blocks/
-│   │   └── default.nix               #   → packages.<system>.match-blocks, pkgs.match-blocks
-│   └── by-name/                      #   Optional by-name layout (packagesByName = true)
-│       └── co/
-│           └── cowsay/
-│               └── package.nix       #   → packages.<system>.cowsay, pkgs.cowsay
-│
-├── legacyPackages/                   # Per-system legacy packages (auto-detect: "legacyPackages")
-│   ├── hello/
-│   │   └── default.nix               #   → legacyPackages.<system>.hello
-│   └── by-name/                      #   Optional by-name layout (legacyPackagesByName = true)
-│       └── he/
-│           └── hello/
-│               └── package.nix       #   → legacyPackages.<system>.hello
-│
-├── shells/                           # Dev shells (auto-detect: "shells", "devShells")
-│   └── default/
-│       └── default.nix               #   → devShells.<system>.default
-│
-├── checks/                           # Per-system checks (auto-detect: "checks")
-│   └── pre-commit/
-│       └── default.nix               #   → checks.<system>.pre-commit
-│
-├── overlays/                         # Overlays (auto-detect: "overlays")
-│   └── custom/
-│       └── default.nix               #   → overlays.custom
-│
-├── templates/                        # Flake templates (auto-detect: "templates")
-│   └── rust/                         #   non-recursive by default
-│       └── default.nix               #   → templates.rust
-│
-├── apps/                             # Per-system apps (auto-detect: "apps")
-│   └── serve/
-│       └── default.nix               #   → apps.<system>.serve
-│
-├── formatters/                       # Formatter (auto-detect: "formatters", "formatter")
-│   └── default.nix                   #   returns a derivation → formatter.<system>
-│                                     #   e.g. { pkgs, ... }: pkgs.nixfmt-rfc-style
-│
-├── hydraJobs/                        # Custom CI jobs (used when hydraJobs.enable = true)
-│   └── build/
-│       └── hello/
-│           └── default.nix           #   → hydraJobs.build.<system>.hello
-│
-├── systems/                          # auto-detect: "systems", "hosts"
-│   └── x86_64-linux/
-│       ├── server/default.nix        # → nixosConfigurations.server
-│       └── server/meta.nix           #   optional host meta (see Host Meta)
-│                                     #   e.g. { images = ["iso"]; }
-│
-└── homes/                            # auto-detect: "homes"
-    └── x86_64-linux/
-        └── alice@server/default.nix  # → homeConfigurations."alice@server"
-```
+## Layout
 
-Packages under `packages/` are also registered in `pkgs` as `pkgs.<name>`, so any
-per-system module can use them. Disable this with `packagesToPkgs = false`. See
-[Packages](/mkflake#packages).
+:::file-tree
+* +src
+  * flake.nix
+  * +lib → lib.myproject, merged into every module's lib
+    * default.nix → lib.myproject.\* (root attrs)
+    * +keys
+      * default.nix → lib.myproject.keys
+  * +modules
+    * +nixos
+      * +net → nixosModules.net
+        * default.nix
+        * helpers.nix not discovered, import it from default.nix
+        * +vpn
+          * default.nix → grouped into nixosModules.net
+    * +darwin
+      * +dock
+        * default.nix → darwinModules.dock
+    * +shared
+      * +users
+        * default.nix → nixosModules.users and darwinModules.users
+    * +home
+      * +git
+        * default.nix → homeModules.git
+  * +packages
+    * +known-hosts
+      * default.nix → packages.system.known-hosts and pkgs.known-hosts
+    * +by-name
+      * +co
+        * +cowsay
+          * package.nix → only with packagesByName
+  * +legacyPackages
+    * +hello
+      * default.nix → legacyPackages.system.hello
+  * +shells
+    * +default
+      * default.nix → devShells.system.default
+  * +checks
+    * +lint
+      * default.nix → checks.system.lint
+  * +apps
+    * +serve
+      * default.nix → apps.system.serve
+  * +formatters
+    * default.nix → formatter.system
+  * +overlays
+    * +custom
+      * default.nix → overlays.custom
+  * +templates
+    * +rust
+      * default.nix → templates.rust
+  * +hydraJobs
+    * +build
+      * +hello
+        * default.nix → hydraJobs.build.system.hello
+  * +systems
+    * +x86_64-linux
+      * +server
+        * default.nix → nixosConfigurations.server
+        * meta.nix optional host meta
+    * +aarch64-darwin
+      * +macbook
+        * default.nix → darwinConfigurations.macbook
+  * +homes
+    * +x86_64-linux
+      * +alice@server
+        * default.nix → homeConfigurations."alice@server"
+:::
 
-Custom CI jobs live in `hydraJobs/` and are used when `hydraJobs.enable = true`. See
-the [hydraJobs](/hydrajobs) page.
+In the tree, `system` means one entry of `systems`, for example `x86_64-linux`.
 
-## Directory discovery
+## Directory resolution
 
-Each optional directory is resolved from the option value or from the candidate list
-when the option is `null`. `modulesDir` is a name with the default `"modules"`, not an
-auto-detected path.
+Each `<output>Dir` setting takes a directory name. With the default `null`, purr checks
+the candidates below in order and picks the first one present under `src`. If none is
+present, the output is left out.
 
-| Output | Option | Auto-detect candidates |
-|--------|--------|------------------------|
-| Library | `libDir` | `lib/` |
-| Modules | `modulesDir` | `"modules"` (default) |
-| Checks | `checksDir` | `checks/` |
-| Shells | `shellsDir` | `shells/` → `devShells/` |
-| Overlays | `overlaysDir` | `overlays/` |
-| Packages | `packagesDir` | `packages/` |
-| Legacy packages | `legacyPackagesDir` | `legacyPackages/` |
-| Apps | `appsDir` | `apps/` |
-| Templates | `templatesDir` | `templates/` |
-| Formatter | `formatterDir` | `formatters/` → `formatter/` |
-| Systems | `systemsDir` | `systems/` → `hosts/` |
-| Homes | `homesDir` | `homes/` |
-| Hydra jobs | `hydraJobs.dir` | `hydraJobs/` |
+| Output | Setting | Candidates, in order |
+|---|---|---|
+| Project lib | `libDir` | `lib` |
+| Packages | `packagesDir` | `packages` |
+| Legacy packages | `legacyPackagesDir` | `legacyPackages` |
+| Dev shells | `shellsDir` | `shells`, `devShells` |
+| Checks | `checksDir` | `checks` |
+| Apps | `appsDir` | `apps` |
+| Formatter | `formatterDir` | `formatters`, `formatter` |
+| Overlays | `overlaysDir` | `overlays` |
+| Templates | `templatesDir` | `templates` |
+| Systems | `systemsDir` | `systems`, `hosts` |
+| Homes | `homesDir` | `homes` |
+| Hydra jobs | `hydraJobs.dir` | `hydraJobs` |
+| Modules | `modulesDir` | No detection. A plain name that defaults to `"modules"` |
 
-Override any directory with an explicit name:
+To use a different name, set it:
 
-```nix
-# mkFlake
+:::code-group
+```nix [mkFlake]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
-  shellsDir = "myshells";
-  systemsDir = "hosts";
+  shellsDir = "devshells";
+  systemsDir = "machines";
+  hydraJobs.dir = "ci";
 }
+```
 
-# flake-parts
+```nix [flake-parts]
 purr = {
   enable = true;
   src = ./.;
-  shellsDir = "myshells";
-  systemsDir = "hosts";
+  shellsDir = "devshells";
+  systemsDir = "machines";
+  hydraJobs.dir = "ci";
 };
+```
+:::
+
+## Discovery rules per directory
+
+| Directory | Rule |
+|---|---|
+| `modules/<type>/` | Each immediate subdirectory is one export, made of every `default.nix` inside it. Other `.nix` files are skipped |
+| `lib/` | The root `default.nix` and every nested `default.nix`. Nested by directory, or merged flat with `flattenLib = true` |
+| `packages/`, `legacyPackages/`, `shells/`, `checks/`, `apps/` | `<dir>/<name>/default.nix` is output `<name>`. `packages/` and `legacyPackages/` can also read `by-name/<shard>/<name>/package.nix` |
+| `formatters/` | `<dir>/default.nix` only |
+| `overlays/` | `<dir>/<name>/default.nix` is `overlays.<name>` |
+| `templates/` | Immediate subdirectories that hold a `default.nix`. Nested ones too with `templatesRecursive = true` |
+| `hydraJobs/` | `<group>/<job>/default.nix` |
+| `systems/` | `<arch>-<format>/<name>/default.nix`, plus `meta.nix` beside it if present |
+| `homes/` | `<arch>-<format>/<user>@<host>/default.nix` |
+
+For systems and homes, `<format>` is `linux` or `darwin`. Any other value throws.
+
+Per-system files (`packages/`, `legacyPackages/`, `shells/`, `checks/`, `apps/`,
+`formatters/`, and `hydraJobs/`) get a `system` argument with the system string purr is
+building for. Reading it does not evaluate `pkgs`. Use it instead of `pkgs.system`, which
+nixpkgs has deprecated:
+
+```nix
+# shells/default/default.nix
+{ inputs, pkgs, system, ... }:
+pkgs.mkShell {
+  packages = [ inputs.agenix.packages.${system}.default ];
+}
+```
+
+See [Per-system arguments](/mkflake#per-system-arguments) for the details.
+
+### Module grouping
+
+Exports are one level deep. `modules/nixos/services/openssh/default.nix` belongs to
+`nixosModules.services`. There is no `nixosModules.services.openssh`. If you want
+`openssh` as its own export, move it to `modules/nixos/openssh/`. More in
+[Module System](/modules#discovery).
+
+### by-name layout
+
+Set `packagesByName = true` and `packages/by-name/<shard>/<name>/package.nix` becomes
+`packages.<system>.<name>`. The shard is the first two characters of the name.
+`validateByName` lists packages filed under the wrong shard or missing `package.nix`:
+
+```nix
+inputs.purr.lib.validateByName ./. "packages"
+# => [ ]
+# => [ { name = "badshard"; shard = "xx"; error = "shard mismatch: ..."; } ]
 ```

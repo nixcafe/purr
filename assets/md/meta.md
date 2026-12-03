@@ -1,255 +1,253 @@
 # Host Meta
 
-Every system host can carry metadata that purr reads during flake evaluation and
-passes to the host's modules as `purr.meta`. The same data decides which images to
-build and whether the host is exposed as a configuration.
+Each host can have metadata, and purr reads it before evaluating any system. The meta
+decides which images a host builds, whether it shows up as a configuration, and which
+inputs it is built from. Modules see it as `purr.meta`.
 
-## Why host meta
+## Why a separate meta
 
-Host declarations used to live in the host's `default.nix`. purr had to import the
-module with placeholder arguments to read them, which could fail when the module
-touched `config` or `pkgs` at the top level. Host meta is a separate file or config
-value that purr reads directly. The host module is not imported to decide how the
-host is exposed.
+purr has to decide how to expose a host without evaluating it. Host meta comes from a
+`meta.nix` file and from flake-level settings, and both are read directly. purr can list
+images, choose inputs, and link homes without importing the host's `default.nix`.
+Looking up another host in `purr.systemMetas` does not evaluate that host.
 
-## Sources and merge order
+## Merge order
 
-Host meta is merged from up to three sources. Later sources win:
+:::steps
+### Auto-generated keys
 
-1. Auto-generated: `name`, `host`, `arch`, `archFormat`, `format`, `isDarwin`,
-   `isLinux`, `system`, and `homes`. These come from the host's directory path and
-   matched homes.
-2. `meta.nix`: a file next to the host's `default.nix`.
-3. `hosts.<name>.meta`: flake-level config (`hosts` in `mkFlake`, `purr.hosts` in
-   flake-parts).
+`name`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system`, and
+`homes`. purr computes them from the host's directory and the homes linked to it. They
+are reserved, and any value you set for them is dropped.
 
-The two user sources are deep-merged with `lib.recursiveUpdate`, so a flake-level
-config can override one nested key without replacing the whole attrset.
+### `meta.nix`
 
+An optional file beside the host's `default.nix`. It holds an attrset, or a function
+that takes the auto keys plus `host`, `inputs`, `lib`, `namespace`, and `extraArgs`.
+
+### `hosts.<name>.meta`
+
+Set in the flake: `hosts` (and `hostsMeta`) for `mkFlake`, `purr.hosts` for flake-parts.
+purr deep-merges it over `meta.nix` with `lib.recursiveUpdate`. You can change one
+nested key and the attributes around it stay as they were.
+:::
+
+```mermaid
+flowchart TD
+  file["meta.nix"]
+  flake["hosts.server.meta"]
+  merge["recursiveUpdate"]
+  drop["drop reserved keys, warn once"]
+  derive["derive images and deployable"]
+  auto["auto keys"]
+  meta["purr.meta"]
+
+  file --> merge
+  flake -->|"wins"| merge
+  merge --> drop
+  drop --> derive
+  derive --> meta
+  auto --> meta
 ```
-auto meta -> meta.nix -> hosts.<name>.meta
- (lowest)                  (highest)
-```
+
+The result is `auto // user // { images; deployable; }`. Your values cannot replace an
+auto-generated key.
 
 ## `meta.nix`
 
-Place `meta.nix` next to the host's
-`systems/<arch>-<format>/<name>/default.nix`:
-
 ```
-src/
-└── systems/
-    └── x86_64-linux/
-        └── server/
-            ├── default.nix
-            └── meta.nix          # optional host metadata
+systems/
+└── x86_64-linux/
+    └── server/
+        ├── default.nix
+        └── meta.nix
 ```
 
-### Plain attrset
-
-```nix
+:::code-group
+```nix [Attrset]
 # systems/x86_64-linux/server/meta.nix
 {
   images = [ "iso" "qemu" ];
+  deployable = true;
   tier = "prod";
 }
 ```
 
-### Function
-
-`meta.nix` may also be a function. purr calls it with the auto-generated meta plus
-fixed values. The arguments are bound lazily, so conditions such as
-`if inputs ? nix-darwin then ...` do not force nixpkgs or the module system:
-
-```nix
+```nix [Function]
 # systems/x86_64-linux/server/meta.nix
-{ inputs, lib, arch, ... }:
-assert lib != null;
-if arch == "x86_64" && inputs ? home-manager then
-  {
-    images = [ "iso" "qemu" ];
-    tier = "prod";
-  }
+{ inputs, arch, ... }:
+if arch == "x86_64" && inputs ? nixpkgs-unstable then
+  { roles.nixpkgs = "nixpkgs-unstable"; tier = "edge"; }
 else
-  { images = [ ]; tier = "dev"; }
+  { tier = "stable"; }
 ```
+:::
 
-| Parameter | Description |
+The function's arguments are lazy. A condition on `inputs` or `lib` does not force
+nixpkgs or evaluate any module.
+
+| Argument | Description |
 |---|---|
-| `inputs` | The flake inputs |
-| `lib` | The merged purr lib (nixpkgs lib plus the namespace lib) |
-| `namespace` | The configured namespace, or `null` |
-| `extraArgs` | The configured `extraArgs` |
-| `host` / `name` | Host name |
-| `system` | Full triple, for example `"x86_64-linux"` |
+| `host`, `name` | Host name |
+| `system` | Full system string, for example `"x86_64-linux"` |
 | `arch` | Architecture, for example `"x86_64"` |
 | `archFormat` | Directory name, for example `"x86_64-linux"` |
 | `format` | `"linux"` or `"darwin"` |
-| `isDarwin` / `isLinux` | Platform booleans |
-| `homes` | Matched homes, for example `[{ user = "alice"; host = "server"; }]` |
-| `...` | Extra arguments are accepted but not forced |
+| `isDarwin`, `isLinux` | Platform booleans |
+| `homes` | Linked homes, for example `[ { user = "alice"; host = "server"; } ]` |
+| `inputs` | The raw flake inputs |
+| `lib` | The merged lib, nixpkgs lib plus the project lib |
+| `namespace` | The namespace, or `null` |
+| `extraArgs` | The `extraArgs` attrset as configured |
 
-`pkgs`, `config`, and `options` are not provided. Meta evaluation does not evaluate a
-NixOS or home-manager configuration.
+There is no `pkgs`, `config`, or `options` here.
 
 ## `hosts.<name>.meta`
 
-### mkFlake
-
-```nix
+:::code-group
+```nix [mkFlake]
 inputs.purr.lib.mkFlake {
   inherit inputs;
   src = ./.;
-  hosts.server.meta = {
-    tier = "prod";      # deep-merges over meta.nix
+  hosts.server.meta.tier = "prod";
+  # Deep-merged on top of hosts.<name>.meta.
+  hostsMeta.server.roles.nixpkgs = "nixpkgs-unstable";
+}
+```
+
+```nix [flake-parts]
+purr.hosts.server.meta = {
+  tier = "prod";
+  roles.nixpkgs = "nixpkgs-unstable";
+};
+```
+:::
+
+If no `systems/<arch>-<format>/<name>/default.nix` matches the name, purr throws.
+
+## Reserved keys
+
+If `meta.nix` or `hosts.<name>.meta` sets one of these keys, purr drops the value and
+prints one warning for that host.
+
+| Key | Value |
+|---|---|
+| `name`, `host` | Host name |
+| `arch` | Architecture |
+| `archFormat` | Directory name |
+| `format` | `"linux"` or `"darwin"` |
+| `isDarwin`, `isLinux` | Platform booleans |
+| `system` | Full system string |
+| `homes` | Linked homes, as `{ user, host }` records |
+
+## Behaviour keys
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `images` | list of strings | `[ ]` | Image formats for a Linux host. Built as `images.<host>.<format>` and mirrored into hydraJobs |
+| `deployable` | bool | `images == [ ] \|\| isDarwin` | Whether the host is listed in `nixosConfigurations` or `darwinConfigurations` |
+| `roles` | attrs | `{ }` | Input keys for this host. See [roles](/meta#roles) |
+
+A Linux host that sets `images` and leaves `deployable` unset only produces images. See
+[Image-only hosts](/systems-homes#image-only-hosts). On a darwin host, `images` has no
+effect.
+
+## Roles
+
+`meta.roles.<role>` tells a host which key of the effective inputs to use. The effective
+inputs are whatever `inputsFor` returns. Roles have their own attribute, so their names
+never clash with your custom keys.
+
+| Role | Fallback when absent or `null` | Selects |
+|---|---|---|
+| `nixpkgs` | `"nixpkgs"` | `lib.nixosSystem`, the host's merged `lib`, and standalone home `pkgs` |
+| `home-manager` | `"home-manager"`, then `"homeManager"` | Linking, the bridge module, and standalone `homeManagerConfiguration` |
+| `nix-darwin` | `"nix-darwin"`, then `"darwin"` | `lib.darwinSystem` |
+
+```nix
+# systems/x86_64-linux/server/meta.nix
+{
+  roles = {
+    nixpkgs = "nixpkgs-stable";
+    home-manager = "home-manager-stable";
   };
 }
 ```
 
-### flake-parts
+* If a role names a key that the effective inputs do not have, purr throws. Make sure
+  `inputsFor` returns every input a host refers to.
+* purr rebuilds each host's merged `lib` from that host's `nixpkgs` role. Values taken
+  from `lib`, such as `system.nixos.revision`, then agree with the host's `pkgs`.
+* A home takes `roles.nixpkgs` and `roles.home-manager` from the host in its
+  `<user>@<host>` name. With no such host, it uses the fallbacks.
+* `roles.home-manager` is enough on its own to link a host's homes. The flake does not
+  need a default `home-manager` input.
+* Roles affect only what purr builds from. Modules still get the raw `inputs`.
+
+## `purr.meta` in system modules
 
 ```nix
-purr.hosts.server.meta = {
-  tier = "prod";
-};
+# systems/x86_64-linux/server/default.nix
+{ purr, ... }:
+{
+  services.nginx.enable = purr.meta.tier == "prod";
+  system.stateVersion = "25.05";
+}
 ```
 
-Referencing a host that has no matching
-`systems/<arch>-<format>/<name>/default.nix` is an error.
+With the meta shown above, the host gets this `purr.meta`:
 
-## Reserved keys
+```nix
+{
+  name = "server";
+  host = "server";
+  arch = "x86_64";
+  archFormat = "x86_64-linux";
+  format = "linux";
+  isDarwin = false;
+  isLinux = true;
+  system = "x86_64-linux";
+  homes = [ { user = "alice"; host = "server"; } ];
+  images = [ "iso" "qemu" ];
+  deployable = true;
+  roles = { nixpkgs = "nixpkgs-stable"; home-manager = "home-manager-stable"; };
+  tier = "prod";
+}
+```
 
-The auto-generated keys cannot be overridden. Setting one in `meta.nix` or
-`hosts.<name>.meta` emits a warning during flake evaluation and drops the user value.
+`purr.systemMetas` has the merged meta of every discovered host. That includes the
+current host and image-only hosts.
 
-| Reserved key | Auto-generated value |
-|---|---|
-| `name` | Host name |
-| `host` | Host name (alias of `name`) |
-| `arch` | Architecture |
-| `archFormat` | Arch-format directory name |
-| `format` | `"linux"` or `"darwin"` |
-| `isDarwin` / `isLinux` | Platform booleans |
-| `system` | Full triple |
-| `homes` | Matched homes |
+## `purr.meta` in home modules
 
-## Behaviour keys
+In home modules, `purr.meta` has fewer keys. The host's full meta is in
+`purr.systemMeta`:
 
-These keys are consumed by purr:
-
-| Key | Type | Description |
+| | `purr.meta` | `purr.systemMeta` |
 |---|---|---|
-| `images` | list of strings | Image formats to build for a Linux host. Exposed as `images.<host>.<format>`, and as `hydraJobs.images.<host>.<format>` when hydraJobs is enabled. Each format maps to `config.system.build.images.<format>` |
-| `deployable` | bool | Whether the host is exposed in `nixosConfigurations` or `darwinConfigurations`. Defaults to `true` when `images` is empty or the host is darwin |
-| `roles` | attrs | Maps a role name to a key of the effective inputs, for example `roles.nixpkgs = "nixpkgs-stable"`. See [roles](#roles-per-host-inputs) |
+| Standalone home | `user`, `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system` | Full meta of the host in `<user>@<host>`, or `null` |
+| Bridged home | `host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system` | Full meta of the linked host |
 
-A Linux host with `images` and no explicit `deployable` is image-only. It is excluded
-from the configuration outputs and the hydraJobs config groups, so its
-`system.build.toplevel` is not evaluated. See
-[Image-only hosts](/systems-homes#image-only-hosts).
-
-### roles (per-host inputs)
-
-Different hosts can build from different inputs, for example a second nixpkgs or a
-different home-manager. Two pieces work together:
-
-1. `inputsFor` filters or replaces the raw flake inputs into the effective inputs
-   that purr builds from internally. See
-   [mkFlake](/mkflake#per-host-inputs-multi-nixpkgs) or
-   [flake-parts](/flake-parts). Default is the identity.
-2. `meta.roles.<role>` points a host at an effective-input key. The role names
-   (`nixpkgs`, `home-manager`, `nix-darwin`) live under `roles` so they do not collide
-   with custom meta keys. If a role is absent, purr falls back to the conventional
-   input key (`nixpkgs`, `home-manager` or `homeManager`, `nix-darwin` or `darwin`).
+A bridged home has no `user` in `purr.meta`. All users on a host share one
+`home-manager.extraSpecialArgs`, so it cannot hold a per-user value. Use the `user`
+module argument or `config.home.username`. `images`, `deployable`, `roles`, and custom
+keys exist only in `purr.systemMeta`.
 
 ```nix
-# systems/x86_64-linux/server/meta.nix
-{
-  roles.nixpkgs = "nixpkgs-stable";
-  roles."home-manager" = "home-manager-stable";
-  tier = "prod";
-}
-```
-
-Role replacement is internal. It changes which input purr uses to build pkgs, system
-configs, home configs, and the merged lib base. The `inputs` argument that modules
-receive is never modified. Homes inherit their linked system's nixpkgs; unmatched
-homes use the effective-input default. Referencing an input that is missing from the
-effective inputs throws an error.
-
-## `purr.meta`
-
-For system modules, the merged meta is passed through `specialArgs.purr.meta`. The
-home-manager bridge receives the same host meta through `extraSpecialArgs`. It always
-contains the 9 auto-generated keys plus the normalized `images` and derived
-`deployable`, plus any custom keys:
-
-```nix
-# systems/x86_64-linux/server/default.nix
+# homes/x86_64-linux/alice@server/default.nix
 { purr, ... }:
 {
-  networking.hostName = purr.meta.name;     # "server"
-  services.foo.enable = purr.meta.tier == "prod";
-  system.stateVersion = "24.11";
+  # systemMeta is null for a standalone home without a matching host.
+  programs.ssh.enable = (purr.systemMeta.tier or null) == "prod";
 }
 ```
 
-```nix
-purr.meta =
-  {
-    name = "server";
-    host = "server";
-    arch = "x86_64";
-    archFormat = "x86_64-linux";
-    format = "linux";
-    isDarwin = false;
-    isLinux = true;
-    system = "x86_64-linux";
-    homes = [ { user = "alice"; host = "server"; } ];
-    images = [ "iso" "qemu" ];
-    deployable = true;
-    tier = "prod";      # custom key
-  }
-```
-
-### `purr.systemMetas`
-
-Every discovered host's merged meta is registered in `purr.systemMetas`, a pure
-metadata registry keyed by host name. The registry includes the current host and is
-available to both system and home modules. Reading another host's facts does not
-evaluate that host's config:
-
-```nix
-# systems/x86_64-linux/server/default.nix
-{ purr, ... }:
-{
-  services.bar.enable = purr.systemMetas.workstation.tier == "dev";
-}
-```
-
-Home modules also get `purr.systemMeta`, the merged meta of the system named by the
-home's host, or `null` when no matching system exists.
-
-### Custom keys
-
-Any key other than the reserved and behaviour keys is passed through and exposed as
-`purr.meta.<key>`. This is a free-form slot for labels, groups, feature flags, or
-other data that both purr and your modules need to read.
+See also [Systems & Homes](/systems-homes#standalone-and-bridged-homes).
 
 ## Validation
 
-* `images` must be a list, otherwise evaluation throws.
-* `meta.nix` must evaluate to an attrset, otherwise evaluation throws.
-* `hosts.<name>.meta` referencing a nonexistent host throws.
-* Reserved keys are dropped with a warning, not an error.
-
-## Homes
-
-Standalone home modules receive `purr.meta` with home-specific fields (`user`,
-`host`, `arch`, `archFormat`, `format`, `isDarwin`, `isLinux`, `system`). They do not
-receive the full host meta, so `images` and `deployable` are absent. Bridged homes
-receive the host's merged meta as both `purr.meta` and `purr.systemMeta`; use the
-`user` module argument for the username there. In both forms `purr.systemMetas` is the
-host registry, and `purr.systemMeta` is the linked system's merged meta (or `null` for
-an unlinked standalone home). See
-[Systems & Homes: purr metadata](/systems-homes#purr-metadata).
+* `meta.nix` has to evaluate to an attrset.
+* `images` has to be a list.
+* `hosts.<name>.meta` for a host that does not exist throws.
+* A role that names a missing input throws.
+* A reserved key is dropped with a warning. It is not an error.

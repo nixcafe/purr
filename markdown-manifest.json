@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "files": {
+    "/api.md": "d6a8f59909545b7e2b95f10c7744b52184fe28fe3153c8e3f2ad295fdcb59665",
+    "/directory-structure.md": "aa54fdf5667b6c46b3e5bae2e1a2b05e905e66e563e149e8b0943b0acb24d5f6",
+    "/flake-parts.md": "d69758d305676b5fb5d7629b505fde1d8b3bfbc282a63021ed1636318706caa8",
+    "/hydrajobs.md": "f1b7c3221a4ddeaa6d08c3045b23aa979428f19e1f62f16061a057002de5837b",
+    "/index.md": "5c089eaab566bac9c138ec194c5d3070ecd234dd39c02c2a39b98a62df8e0a2c",
+    "/llms-full.txt": "2f5de49241a321dafd3755dd8c3bd638231cf2f17bc130478fd78dc3c671935b",
+    "/llms.txt": "5124349ce5fc12b201a2d928baca1136e71a85cd152bcf1874d47942c705b2c3",
+    "/meta.md": "516bb077ac3c6ad4c70789a912820d66954f175b762350c2e36f666fdb7dae43",
+    "/mkflake.md": "adc7d25612bba52267aa828f2eb5fb8434e89472bb01fd7d063920c621663388",
+    "/modules.md": "12ac2fa854992d3eadc149a3c207c922e8387c99d9d5109676d6fc794af182a6",
+    "/systems-homes.md": "cbe53729bdb093fafce728ac440cf4c420f9138069e2354856d398d5c56e7d74"
+  }
+}
